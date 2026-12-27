@@ -6,11 +6,14 @@
 
 #include "glimmer_vision.hpp"
 #include "glimmer_vision_cuda.hpp"
+#include "glimmer_host_dequant.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -20,6 +23,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -708,60 +712,102 @@ inline float host_f16_to_f32(uint16_t h) noexcept {
     return f;
 }
 
-inline uint16_t host_f32_to_bf16_rn(float x) noexcept {
+// The matrices and activations are FP16: as fast as BF16 on the tensor cores, with 3 more bits. Values outside the
+// FP16 range are clamped (the residual stream and the attention scores stay FP32).
+inline uint16_t host_f32_to_fp16_rn(float x) noexcept {
     uint32_t u = 0;
     std::memcpy(&u, &x, sizeof(u));
-    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
-        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    u &= 0x7FFFFFFFu;
+    if (u > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);
+    if (u >= 0x477FF000u) return static_cast<uint16_t>(sign | 0x7BFFu);
+    if (u < 0x38800000u) {
+        // Subnormal: let the FP32 adder round to the FP16 step of 2^-24.
+        float a = 0.0f;
+        std::memcpy(&a, &u, sizeof(a));
+        a += 0.5f;
+        uint32_t r = 0;
+        std::memcpy(&r, &a, sizeof(r));
+        return static_cast<uint16_t>(sign | (r - 0x3F000000u));
     }
-    const uint32_t lsb = (u >> 16) & 1u;
-    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+    const uint32_t lsb = (u >> 13) & 1u;
+    return static_cast<uint16_t>(sign | ((u - 0x38000000u + 0x0FFFu + lsb) >> 13));
 }
 
-__device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) {
-    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+// Late layers have a few very large values: FFN, branch and projector buffers hold their values divided by this.
+constexpr float kWide = 64.0f;
+
+__device__ __forceinline__ float dev_fp16_to_f32(uint16_t h) {
+    return __half2float(__ushort_as_half(h));
 }
 
-__device__ __forceinline__ uint16_t dev_f32_to_bf16_rn(float x) {
-    const uint32_t u = __float_as_uint(x);
-    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
-        return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    }
-    const uint32_t lsb = (u >> 16) & 1u;
-    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+__device__ __forceinline__ uint16_t dev_f32_to_fp16_rn(float x) {
+    return __half_as_ushort(__float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f)));
 }
 
 __device__ __forceinline__ float dev_gelu_f32(float x) {
     return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
 }
 
-bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, std::string& err) {
+bool stage_tensor_fp16(const TensorView& t, uint16_t* dst, const char* label, std::string& err) {
     if (!t.data || t.n_in <= 0 || t.n_out <= 0) {
         err = std::string("glimmer_vision_cuda: invalid tensor view for ") + label;
         return false;
     }
     const size_t elems = static_cast<size_t>(t.n_in) * static_cast<size_t>(t.n_out);
-    if (t.type == 30) {
+    if (t.type == 1) {
         std::memcpy(dst, t.data, elems * sizeof(uint16_t));
         return true;
     }
     if (t.type == 0) {
         const float* src = reinterpret_cast<const float*>(t.data);
         for (size_t i = 0; i < elems; ++i) {
-            dst[i] = host_f32_to_bf16_rn(src[i]);
+            dst[i] = host_f32_to_fp16_rn(src[i]);
         }
         return true;
     }
-    if (t.type == 1) {
+    if (t.type == 30) {
         const uint16_t* src = reinterpret_cast<const uint16_t*>(t.data);
         for (size_t i = 0; i < elems; ++i) {
-            dst[i] = host_f32_to_bf16_rn(host_f16_to_f32(src[i]));
+            dst[i] = host_f32_to_fp16_rn(bf16_bits_to_f32(src[i]));
         }
         return true;
     }
-    err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
-          label + " (got tensor type " + std::to_string(t.type) + ")";
-    return false;
+    // Quantized weights (Q4_1, Q8_0, ...): unpack the rows on a few host threads.
+    if (t.row_bytes == 0) {
+        err = std::string("glimmer_vision_cuda: missing row size for ") + label;
+        return false;
+    }
+    const int n_rows = t.n_out;
+    const int n_cols = t.n_in;
+    constexpr int kRows = 64;
+    std::atomic<int> next{0};
+    std::atomic<bool> ok{true};
+    auto work = [&]() {
+        std::vector<float> tmp(static_cast<size_t>(n_cols));
+        while (ok.load(std::memory_order_relaxed)) {
+            const int r0 = next.fetch_add(kRows);
+            if (r0 >= n_rows) return;
+            for (int r = r0; r < std::min(n_rows, r0 + kRows); ++r) {
+                if (!dequant_row(t.type, t.data + static_cast<size_t>(r) * t.row_bytes, tmp.data(), n_cols)) {
+                    ok.store(false);
+                    return;
+                }
+                uint16_t* row = dst + static_cast<size_t>(r) * static_cast<size_t>(n_cols);
+                for (int c = 0; c < n_cols; ++c) row[c] = host_f32_to_fp16_rn(tmp[static_cast<size_t>(c)]);
+            }
+        }
+    };
+    const int n_threads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 16);
+    std::vector<std::thread> threads;
+    for (int i = 1; i < n_threads; ++i) threads.emplace_back(work);
+    work();
+    for (auto& th : threads) th.join();
+    if (!ok.load()) {
+        err = std::string("glimmer_vision_cuda: unsupported weight type ") + std::to_string(t.type) + " for " + label;
+        return false;
+    }
+    return true;
 }
 
 bool validate_weight_type(const TensorView& t, const char* label, std::string& err) {
@@ -769,9 +815,8 @@ bool validate_weight_type(const TensorView& t, const char* label, std::string& e
         err = std::string("glimmer_vision_cuda: invalid weight tensor for ") + label;
         return false;
     }
-    if (t.type != 30 && t.type != 0 && t.type != 1) {
-        err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
-              label + " (got tensor type " + std::to_string(t.type) + ")";
+    if (t.type != 30 && t.type != 0 && t.type != 1 && t.row_bytes == 0) {
+        err = std::string("glimmer_vision_cuda: missing row size for ") + label;
         return false;
     }
     return true;
@@ -801,20 +846,20 @@ LayerOffsets compute_layer_offsets(int H, int I) noexcept {
     return o;
 }
 
-bool stage_layer_bf16(const LayerView& lv, const LayerOffsets& off, uint16_t* dst, std::string& err) {
-    return stage_tensor_bf16(lv.q_w, dst + off.q, "attn_q.weight", err) &&
-           stage_tensor_bf16(lv.k_w, dst + off.k, "attn_k.weight", err) &&
-           stage_tensor_bf16(lv.v_w, dst + off.v, "attn_v.weight", err) &&
-           stage_tensor_bf16(lv.out_w, dst + off.out, "attn_out.weight", err) &&
-           stage_tensor_bf16(lv.ffn_up_w, dst + off.up, "ffn_up.weight", err) &&
-           stage_tensor_bf16(lv.ffn_down_w, dst + off.down, "ffn_down.weight", err);
+bool stage_layer_fp16(const LayerView& lv, const LayerOffsets& off, uint16_t* dst, std::string& err) {
+    return stage_tensor_fp16(lv.q_w, dst + off.q, "attn_q.weight", err) &&
+           stage_tensor_fp16(lv.k_w, dst + off.k, "attn_k.weight", err) &&
+           stage_tensor_fp16(lv.v_w, dst + off.v, "attn_v.weight", err) &&
+           stage_tensor_fp16(lv.out_w, dst + off.out, "attn_out.weight", err) &&
+           stage_tensor_fp16(lv.ffn_up_w, dst + off.up, "ffn_up.weight", err) &&
+           stage_tensor_fp16(lv.ffn_down_w, dst + off.down, "ffn_down.weight", err);
 }
 
 // Each block handles one token row (t = blockIdx.x) with 256 threads.
 __global__ void k_layer_norm_f32(const float* __restrict__ x,
                                  const float* __restrict__ w,
                                  const float* __restrict__ b,
-                                 uint16_t* __restrict__ out_bf16,
+                                 uint16_t* __restrict__ out_fp16,
                                  float* __restrict__ out_f32,
                                  int H, float eps) {
     const int t = static_cast<int>(blockIdx.x);
@@ -852,11 +897,11 @@ __global__ void k_layer_norm_f32(const float* __restrict__ x,
     const float inv = 1.0f / sqrtf(static_cast<float>(s_red[0] / static_cast<double>(H)) + eps);
     const float mean_f = static_cast<float>(mean);
 
-    uint16_t* ybf = out_bf16 ? (out_bf16 + static_cast<size_t>(t) * static_cast<size_t>(H)) : nullptr;
+    uint16_t* ybf = out_fp16 ? (out_fp16 + static_cast<size_t>(t) * static_cast<size_t>(H)) : nullptr;
     float* yf = out_f32 ? (out_f32 + static_cast<size_t>(t) * static_cast<size_t>(H)) : nullptr;
     for (int i = static_cast<int>(threadIdx.x); i < H; i += 256) {
         const float val = (xr[i] - mean_f) * inv * w[i] + (b ? b[i] : 0.0f);
-        if (ybf) ybf[i] = dev_f32_to_bf16_rn(val);
+        if (ybf) ybf[i] = dev_f32_to_fp16_rn(val);
         if (yf) yf[i] = val;
     }
 }
@@ -887,7 +932,7 @@ __global__ void k_rms_norm_no_weight_f32(float* __restrict__ x, int H, float eps
 }
 
 // Fuses bias add + 2D RoPE + [T, n_head, D] -> [n_head, T, D] transpose.
-__global__ void k_bias_rope2d_transpose_bf16(const uint16_t* __restrict__ in,
+__global__ void k_bias_rope2d_transpose_fp16(const uint16_t* __restrict__ in,
                                              const float* __restrict__ bias,
                                              uint16_t* __restrict__ out,
                                              int T, int grid_w, int n_head, int head_dim) {
@@ -918,24 +963,24 @@ __global__ void k_bias_rope2d_transpose_bf16(const uint16_t* __restrict__ in,
     const float aw = pos_w * freq;
     const float cw = cosf(aw);
     const float sw = sinf(aw);
-    const float x0 = dev_bf16_to_f32(in[src_base + 2 * i]) + (bias ? bias[b_base + 2 * i] : 0.0f);
-    const float x1 = dev_bf16_to_f32(in[src_base + 2 * i + 1]) + (bias ? bias[b_base + 2 * i + 1] : 0.0f);
-    out[dst_base + 2 * i]     = dev_f32_to_bf16_rn(x0 * cw - x1 * sw);
-    out[dst_base + 2 * i + 1] = dev_f32_to_bf16_rn(x0 * sw + x1 * cw);
+    const float x0 = dev_fp16_to_f32(in[src_base + 2 * i]) + (bias ? bias[b_base + 2 * i] : 0.0f);
+    const float x1 = dev_fp16_to_f32(in[src_base + 2 * i + 1]) + (bias ? bias[b_base + 2 * i + 1] : 0.0f);
+    out[dst_base + 2 * i]     = dev_f32_to_fp16_rn(x0 * cw - x1 * sw);
+    out[dst_base + 2 * i + 1] = dev_f32_to_fp16_rn(x0 * sw + x1 * cw);
 
     const float ah = pos_h * freq;
     const float ch = cosf(ah);
     const float sh = sinf(ah);
     const int hi0 = half_d + 2 * i;
     const int hi1 = hi0 + 1;
-    const float y0 = dev_bf16_to_f32(in[src_base + hi0]) + (bias ? bias[b_base + hi0] : 0.0f);
-    const float y1 = dev_bf16_to_f32(in[src_base + hi1]) + (bias ? bias[b_base + hi1] : 0.0f);
-    out[dst_base + hi0] = dev_f32_to_bf16_rn(y0 * ch - y1 * sh);
-    out[dst_base + hi1] = dev_f32_to_bf16_rn(y0 * sh + y1 * ch);
+    const float y0 = dev_fp16_to_f32(in[src_base + hi0]) + (bias ? bias[b_base + hi0] : 0.0f);
+    const float y1 = dev_fp16_to_f32(in[src_base + hi1]) + (bias ? bias[b_base + hi1] : 0.0f);
+    out[dst_base + hi0] = dev_f32_to_fp16_rn(y0 * ch - y1 * sh);
+    out[dst_base + hi1] = dev_f32_to_fp16_rn(y0 * sh + y1 * ch);
 }
 
 // Fuses bias add + [T, n_head, D] -> [n_head, T, D] transpose (for V).
-__global__ void k_bias_transpose_bf16(const uint16_t* __restrict__ in,
+__global__ void k_bias_transpose_fp16(const uint16_t* __restrict__ in,
                                       const float* __restrict__ bias,
                                       uint16_t* __restrict__ out,
                                       int T, int n_head, int head_dim) {
@@ -949,15 +994,15 @@ __global__ void k_bias_transpose_bf16(const uint16_t* __restrict__ in,
     const int t = static_cast<int>(idx / static_cast<size_t>(H));
     const int hd = col / head_dim;
     const int d = col % head_dim;
-    const float val = dev_bf16_to_f32(in[idx]) + (bias ? bias[col] : 0.0f);
+    const float val = dev_fp16_to_f32(in[idx]) + (bias ? bias[col] : 0.0f);
     const size_t dst = (static_cast<size_t>(hd) * static_cast<size_t>(T) +
                         static_cast<size_t>(t)) * static_cast<size_t>(head_dim) +
                        static_cast<size_t>(d);
-    out[dst] = dev_f32_to_bf16_rn(val);
+    out[dst] = dev_f32_to_fp16_rn(val);
 }
 
 // Row-wise softmax over scores [n_head * qt, T] FP32 -> probabilities BF16.
-__global__ void k_softmax_f32_to_bf16(const float* __restrict__ scores,
+__global__ void k_softmax_f32_to_fp16(const float* __restrict__ scores,
                                       uint16_t* __restrict__ probs,
                                       int T) {
     const size_t row = static_cast<size_t>(blockIdx.x);
@@ -997,11 +1042,11 @@ __global__ void k_softmax_f32_to_bf16(const float* __restrict__ scores,
     }
     const float inv = (s_red[0] > 0.0f) ? (1.0f / s_red[0]) : 0.0f;
     for (int s = static_cast<int>(threadIdx.x); s < T; s += 256) {
-        pr[s] = dev_f32_to_bf16_rn(expf(sr[s] - mx) * inv);
+        pr[s] = dev_f32_to_fp16_rn(expf(sr[s] - mx) * inv);
     }
 }
 
-__global__ void k_transpose_bh_to_th_bf16(const uint16_t* __restrict__ in,
+__global__ void k_transpose_bh_to_th_fp16(const uint16_t* __restrict__ in,
                                           uint16_t* __restrict__ out,
                                           int T, int n_head, int head_dim) {
     const int H = n_head * head_dim;
@@ -1021,7 +1066,7 @@ __global__ void k_transpose_bh_to_th_bf16(const uint16_t* __restrict__ in,
 }
 
 __global__ void k_add_bias_residual_f32(float* __restrict__ x,
-                                        const uint16_t* __restrict__ branch_bf16,
+                                        const uint16_t* __restrict__ branch_fp16,
                                         const float* __restrict__ bias,
                                         int T, int H) {
     const size_t total = static_cast<size_t>(T) * static_cast<size_t>(H);
@@ -1029,10 +1074,10 @@ __global__ void k_add_bias_residual_f32(float* __restrict__ x,
                        static_cast<size_t>(threadIdx.x);
     if (idx >= total) return;
     const int col = static_cast<int>(idx % static_cast<size_t>(H));
-    x[idx] += dev_bf16_to_f32(branch_bf16[idx]) + (bias ? bias[col] : 0.0f);
+    x[idx] += dev_fp16_to_f32(branch_fp16[idx]) * kWide + (bias ? bias[col] : 0.0f);
 }
 
-__global__ void k_add_bias_gelu_bf16(uint16_t* __restrict__ buf,
+__global__ void k_add_bias_gelu_fp16(uint16_t* __restrict__ buf,
                                      const float* __restrict__ bias,
                                      int T, int N) {
     const size_t total = static_cast<size_t>(T) * static_cast<size_t>(N);
@@ -1040,20 +1085,20 @@ __global__ void k_add_bias_gelu_bf16(uint16_t* __restrict__ buf,
                        static_cast<size_t>(threadIdx.x);
     if (idx >= total) return;
     const int col = static_cast<int>(idx % static_cast<size_t>(N));
-    const float val = dev_bf16_to_f32(buf[idx]) + (bias ? bias[col] : 0.0f);
-    buf[idx] = dev_f32_to_bf16_rn(dev_gelu_f32(val));
+    const float val = dev_fp16_to_f32(buf[idx]) * kWide + (bias ? bias[col] : 0.0f);
+    buf[idx] = dev_f32_to_fp16_rn(dev_gelu_f32(val) * (1.0f / kWide));
 }
 
-__global__ void k_gelu_bf16(uint16_t* __restrict__ buf, size_t total) {
+__global__ void k_gelu_fp16(uint16_t* __restrict__ buf, size_t total) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                        static_cast<size_t>(threadIdx.x);
     if (idx >= total) return;
-    buf[idx] = dev_f32_to_bf16_rn(dev_gelu_f32(dev_bf16_to_f32(buf[idx])));
+    buf[idx] = dev_f32_to_fp16_rn(dev_gelu_f32(dev_fp16_to_f32(buf[idx]) * kWide) * (1.0f / kWide));
 }
 
 // 2x2 (MxM) pixel-shuffle downsample: channel-outer out[c*(M*M)+s]
-__global__ void k_pixel_shuffle_f32_to_bf16(const float* __restrict__ x,
-                                            uint16_t* __restrict__ out_bf16,
+__global__ void k_pixel_shuffle_f32_to_fp16(const float* __restrict__ x,
+                                            uint16_t* __restrict__ out_fp16,
                                             float* __restrict__ out_f32,
                                             int grid_w, int grid_h, int H, int M) {
     const int nx = grid_w / M;
@@ -1078,7 +1123,7 @@ __global__ void k_pixel_shuffle_f32_to_bf16(const float* __restrict__ x,
                         static_cast<size_t>(mx * M + dx)) * static_cast<size_t>(H) +
                        static_cast<size_t>(c);
     const float val = x[src];
-    out_bf16[idx] = dev_f32_to_bf16_rn(val);
+    out_fp16[idx] = dev_f32_to_fp16_rn(val);
     if (out_f32) out_f32[idx] = val;
 }
 
@@ -1088,22 +1133,21 @@ inline unsigned grid_for(size_t n, int block = 256) {
 
 // Computes Y[T, N] = X[T, K] * W[N, K]^T in row-major order via column-major cuBLAS:
 // Y_cm[N, T] = W_cm[K, N]^T * X_cm[K, T].
-// Caller must verify compute capability >= 8.0 for CUDA_R_16BF Tensor Core support.
-bool gemm_bf16_nt(cublasHandle_t blas,
+// Caller must verify compute capability >= 8.0 for CUDA_R_16F Tensor Core support.
+bool gemm_fp16_nt(cublasHandle_t blas,
                   const uint16_t* d_x,
                   const uint16_t* d_w,
                   void* d_y, cudaDataType_t y_type,
                   int T, int N, int K,
-                  const char* label, std::string& err) {
-    const float one = 1.0f;
+                  const char* label, std::string& err, float alpha = 1.0f) {
     const float zero = 0.0f;
     const cublasStatus_t st = cublasGemmEx(
         blas,
         CUBLAS_OP_T, CUBLAS_OP_N,
         N, T, K,
-        &one,
-        d_w, CUDA_R_16BF, K,
-        d_x, CUDA_R_16BF, K,
+        &alpha,
+        d_w, CUDA_R_16F, K,
+        d_x, CUDA_R_16F, K,
         &zero,
         d_y, y_type, N,
         CUBLAS_COMPUTE_32F,
@@ -1249,7 +1293,7 @@ bool upload_vecs_buffer(const ModelView& model, DeviceBuf<float>& d_vecs,
     return true;
 }
 
-bool upload_projector_bf16(const ModelView& model,
+bool upload_projector_fp16(const ModelView& model,
                            DeviceBuf<uint16_t>& d_mm0,
                            DeviceBuf<uint16_t>& d_mm1,
                            DeviceBuf<uint16_t>& d_mm2,
@@ -1258,9 +1302,9 @@ bool upload_projector_bf16(const ModelView& model,
     const size_t mm1_elems = static_cast<size_t>(model.mm1.n_in) * static_cast<size_t>(model.mm1.n_out);
     const size_t mm2_elems = static_cast<size_t>(model.mm2.n_in) * static_cast<size_t>(model.mm2.n_out);
     std::vector<uint16_t> h_mm0(mm0_elems), h_mm1(mm1_elems), h_mm2(mm2_elems);
-    if (!stage_tensor_bf16(model.mm0, h_mm0.data(), "mm.0.weight", err) ||
-        !stage_tensor_bf16(model.mm1, h_mm1.data(), "mm.1.weight", err) ||
-        !stage_tensor_bf16(model.mm2, h_mm2.data(), "mm.2.weight", err)) {
+    if (!stage_tensor_fp16(model.mm0, h_mm0.data(), "mm.0.weight", err) ||
+        !stage_tensor_fp16(model.mm1, h_mm1.data(), "mm.1.weight", err) ||
+        !stage_tensor_fp16(model.mm2, h_mm2.data(), "mm.2.weight", err)) {
         return false;
     }
     if (!d_mm0.alloc(mm0_elems, "d_mm0", err) ||
@@ -1334,7 +1378,7 @@ bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffse
         return false;
     }
     for (int l = 0; l < L; ++l) {
-        if (!stage_layer_bf16(model.layers[l], loff, h_stage.ptr, err)) return false;
+        if (!stage_layer_fp16(model.layers[l], loff, h_stage.ptr, err)) return false;
         const cudaError_t e = cudaMemcpyAsync(
             next->d_all_layers.ptr + static_cast<size_t>(l) * loff.total_elems,
             h_stage.ptr, layer_bytes, cudaMemcpyHostToDevice, next->compute_stream.s);
@@ -1342,7 +1386,7 @@ bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffse
         const cudaError_t se = cudaStreamSynchronize(next->compute_stream.s);
         if (se != cudaSuccess) { err = cuda_err_str("resident layer sync", se); return false; }
     }
-    if (!upload_projector_bf16(model, next->d_mm0, next->d_mm1, next->d_mm2, err)) {
+    if (!upload_projector_fp16(model, next->d_mm0, next->d_mm1, next->d_mm2, err)) {
         return false;
     }
     const cudaError_t se = cudaStreamSynchronize(next->compute_stream.s);
@@ -1360,7 +1404,7 @@ bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffse
     const double up_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_up0).count();
     std::fprintf(stderr,
-                 "[glimmer] vision_gpu (resident): uploaded %d BF16 layers + projector in %.2f ms "
+                 "[glimmer] vision_gpu (resident): uploaded %d FP16 layers + projector in %.2f ms "
                  "(holding %.1f MiB persistent VRAM until unload/mode-change)\n",
                  L, up_ms, static_cast<double>(state->resident_bytes) / (1024.0 * 1024.0));
     return true;
@@ -1427,6 +1471,8 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         return false;
     }
 
+    // Like the default GPU path: always the first card. With several cards the calling thread may be on another one.
+    (void)cudaSetDevice(0);
     int cur_dev = 0;
     {
         const cudaError_t e = cudaGetDevice(&cur_dev);
@@ -1517,7 +1563,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     DeviceBuf<float> d_x, d_s_chunk;
     DeviceBuf<uint16_t> d_norm, d_q, d_k, d_v, d_q_bh, d_k_bh, d_v_bh;
     DeviceBuf<uint16_t> d_attn_bh, d_attn_th, d_branch, d_ffn, d_p_chunk;
-    DeviceBuf<uint16_t> d_merged_bf16, d_h0, d_h1;
+    DeviceBuf<uint16_t> d_merged_fp16, d_h0, d_h1;
     DeviceBuf<float> d_merged_f32, d_proj;
     DeviceBuf<uint16_t> d_slot[2];
     PinnedBuf<uint16_t> h_stage[2];
@@ -1574,7 +1620,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
             !done_ev[1].create("done_ev1", err)) {
             return false;
         }
-        if (!stage_layer_bf16(model.layers[0], loff, h_stage[0].ptr, err)) return false;
+        if (!stage_layer_fp16(model.layers[0], loff, h_stage[0].ptr, err)) return false;
         cudaError_t e = cudaMemcpyAsync(d_slot[0].ptr, h_stage[0].ptr, layer_bytes,
                                         cudaMemcpyHostToDevice, copy_stream.s);
         if (e != cudaSuccess) { err = cuda_err_str("layer0 H2D", e); return false; }
@@ -1603,7 +1649,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                     const cudaError_t e = cudaEventSynchronize(copied_ev[nxt].ev);
                     if (e != cudaSuccess) { err = cuda_err_str("wait h_stage", e); return false; }
                 }
-                if (!stage_layer_bf16(model.layers[l + 1], loff, h_stage[nxt].ptr, err)) {
+                if (!stage_layer_fp16(model.layers[l + 1], loff, h_stage[nxt].ptr, err)) {
                     return false;
                 }
                 if (slot_used[nxt]) {
@@ -1637,17 +1683,17 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
             d_x.ptr, d_ln1_w, d_ln1_b, d_norm.ptr, nullptr, H, model.eps);
 
-        if (!gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.q, d_q.ptr, CUDA_R_16BF, T, H, H, "q_proj", err) ||
-            !gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.k, d_k.ptr, CUDA_R_16BF, T, H, H, "k_proj", err) ||
-            !gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.v, d_v.ptr, CUDA_R_16BF, T, H, H, "v_proj", err)) {
+        if (!gemm_fp16_nt(blas_h, d_norm.ptr, lw_base + loff.q, d_q.ptr, CUDA_R_16F, T, H, H, "q_proj", err) ||
+            !gemm_fp16_nt(blas_h, d_norm.ptr, lw_base + loff.k, d_k.ptr, CUDA_R_16F, T, H, H, "k_proj", err) ||
+            !gemm_fp16_nt(blas_h, d_norm.ptr, lw_base + loff.v, d_v.ptr, CUDA_R_16F, T, H, H, "v_proj", err)) {
             return false;
         }
 
-        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
+        k_bias_rope2d_transpose_fp16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
             d_q.ptr, d_q_b, d_q_bh.ptr, T, grid_w, n_head, head_dim);
-        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
+        k_bias_rope2d_transpose_fp16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
             d_k.ptr, d_k_b, d_k_bh.ptr, T, grid_w, n_head, head_dim);
-        k_bias_transpose_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
+        k_bias_transpose_fp16<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
 
         const long long stride_qkv = static_cast<long long>(T) * static_cast<long long>(head_dim);
@@ -1659,9 +1705,9 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                 CUBLAS_OP_T, CUBLAS_OP_N,
                 T, qt, head_dim,
                 &attn_scale,
-                d_k_bh.ptr, CUDA_R_16BF, head_dim, stride_qkv,
+                d_k_bh.ptr, CUDA_R_16F, head_dim, stride_qkv,
                 d_q_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
-                CUDA_R_16BF, head_dim, stride_qkv,
+                CUDA_R_16F, head_dim, stride_qkv,
                 &zero,
                 d_s_chunk.ptr, CUDA_R_32F, T, stride_s,
                 n_head,
@@ -1671,18 +1717,18 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
                 err = cublas_err_str("attn_qk", st);
                 return false;
             }
-            k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
+            k_softmax_f32_to_fp16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
                 d_s_chunk.ptr, d_p_chunk.ptr, T);
             st = cublasGemmStridedBatchedEx(
                 blas_h,
                 CUBLAS_OP_N, CUBLAS_OP_N,
                 head_dim, qt, T,
                 &one,
-                d_v_bh.ptr, CUDA_R_16BF, head_dim, stride_qkv,
-                d_p_chunk.ptr, CUDA_R_16BF, T, stride_s,
+                d_v_bh.ptr, CUDA_R_16F, head_dim, stride_qkv,
+                d_p_chunk.ptr, CUDA_R_16F, T, stride_s,
                 &zero,
                 d_attn_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
-                CUDA_R_16BF, head_dim, stride_qkv,
+                CUDA_R_16F, head_dim, stride_qkv,
                 n_head,
                 CUBLAS_COMPUTE_32F,
                 CUBLAS_GEMM_DEFAULT);
@@ -1692,10 +1738,10 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
             }
         }
 
-        k_transpose_bh_to_th_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
+        k_transpose_bh_to_th_fp16<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_attn_bh.ptr, d_attn_th.ptr, T, n_head, head_dim);
-        if (!gemm_bf16_nt(blas_h, d_attn_th.ptr, lw_base + loff.out, d_branch.ptr, CUDA_R_16BF,
-                          T, H, H, "out_proj", err)) {
+        if (!gemm_fp16_nt(blas_h, d_attn_th.ptr, lw_base + loff.out, d_branch.ptr, CUDA_R_16F,
+                          T, H, H, "out_proj", err, 1.0f / kWide)) {
             return false;
         }
         k_add_bias_residual_f32<<<grid_for(th_elems), 256, 0, compute_s>>>(
@@ -1703,13 +1749,13 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
 
         k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
             d_x.ptr, d_ln2_w, d_ln2_b, d_norm.ptr, nullptr, H, model.eps);
-        if (!gemm_bf16_nt(blas_h, d_norm.ptr, lw_base + loff.up, d_ffn.ptr, CUDA_R_16BF,
-                          T, I, H, "ffn_up", err)) {
+        if (!gemm_fp16_nt(blas_h, d_norm.ptr, lw_base + loff.up, d_ffn.ptr, CUDA_R_16F,
+                          T, I, H, "ffn_up", err, 1.0f / kWide)) {
             return false;
         }
-        k_add_bias_gelu_bf16<<<grid_for(ti_elems), 256, 0, compute_s>>>(
+        k_add_bias_gelu_fp16<<<grid_for(ti_elems), 256, 0, compute_s>>>(
             d_ffn.ptr, d_up_b, T, I);
-        if (!gemm_bf16_nt(blas_h, d_ffn.ptr, lw_base + loff.down, d_branch.ptr, CUDA_R_16BF,
+        if (!gemm_fp16_nt(blas_h, d_ffn.ptr, lw_base + loff.down, d_branch.ptr, CUDA_R_16F,
                           T, H, I, "ffn_down", err)) {
             return false;
         }
@@ -1741,10 +1787,10 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
 
     // 2x2 pixel-shuffle merge
     const size_t merged_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(merged_dim);
-    if (!d_merged_bf16.alloc(merged_elems, "d_merged_bf16", err)) return false;
+    if (!d_merged_fp16.alloc(merged_elems, "d_merged_fp16", err)) return false;
     if (capture_trace && !d_merged_f32.alloc(merged_elems, "d_merged_f32", err)) return false;
-    k_pixel_shuffle_f32_to_bf16<<<grid_for(merged_elems), 256, 0, compute_s>>>(
-        d_x.ptr, d_merged_bf16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid_w, grid_h, H, M);
+    k_pixel_shuffle_f32_to_fp16<<<grid_for(merged_elems), 256, 0, compute_s>>>(
+        d_x.ptr, d_merged_fp16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid_w, grid_h, H, M);
     if (capture_trace && !download_f32(out.merged_out, d_merged_f32.ptr, merged_elems, compute_s, "trace_merged", err)) {
         return false;
     }
@@ -1754,7 +1800,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     const size_t h1_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.mm1.n_out);
     const size_t proj_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.proj_dim);
     if (!resident) {
-        if (!upload_projector_bf16(model, local_mm0, local_mm1, local_mm2, err)) {
+        if (!upload_projector_fp16(model, local_mm0, local_mm1, local_mm2, err)) {
             return false;
         }
         mm0_ptr = local_mm0.ptr;
@@ -1766,18 +1812,18 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         !d_proj.alloc(proj_elems, "d_proj", err)) {
         return false;
     }
-    if (!gemm_bf16_nt(blas_h, d_merged_bf16.ptr, mm0_ptr, d_h0.ptr, CUDA_R_16BF,
-                      n_tok, model.mm0.n_out, model.mm0.n_in, "mm0", err)) {
+    if (!gemm_fp16_nt(blas_h, d_merged_fp16.ptr, mm0_ptr, d_h0.ptr, CUDA_R_16F,
+                      n_tok, model.mm0.n_out, model.mm0.n_in, "mm0", err, 1.0f / kWide)) {
         return false;
     }
-    k_gelu_bf16<<<grid_for(h0_elems), 256, 0, compute_s>>>(d_h0.ptr, h0_elems);
-    if (!gemm_bf16_nt(blas_h, d_h0.ptr, mm1_ptr, d_h1.ptr, CUDA_R_16BF,
+    k_gelu_fp16<<<grid_for(h0_elems), 256, 0, compute_s>>>(d_h0.ptr, h0_elems);
+    if (!gemm_fp16_nt(blas_h, d_h0.ptr, mm1_ptr, d_h1.ptr, CUDA_R_16F,
                       n_tok, model.mm1.n_out, model.mm1.n_in, "mm1", err)) {
         return false;
     }
-    k_gelu_bf16<<<grid_for(h1_elems), 256, 0, compute_s>>>(d_h1.ptr, h1_elems);
-    if (!gemm_bf16_nt(blas_h, d_h1.ptr, mm2_ptr, d_proj.ptr, CUDA_R_32F,
-                      n_tok, model.mm2.n_out, model.mm2.n_in, "mm2", err)) {
+    k_gelu_fp16<<<grid_for(h1_elems), 256, 0, compute_s>>>(d_h1.ptr, h1_elems);
+    if (!gemm_fp16_nt(blas_h, d_h1.ptr, mm2_ptr, d_proj.ptr, CUDA_R_32F,
+                      n_tok, model.mm2.n_out, model.mm2.n_in, "mm2", err, kWide)) {
         return false;
     }
     constexpr float kPerceptionEmbNormEps = 1e-5f;

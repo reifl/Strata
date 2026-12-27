@@ -2611,6 +2611,9 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
+        # INFO image_slots=1: the engine takes a request with pictures into a slot like any other (BGEN ... image=<path>)
+        slot_images = has_muse_images and bool((self.info or {}).get("image_slots"))
+        has_muse_images = has_muse_images and not slot_images
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2701,7 +2704,7 @@ class StrataEngine:
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
-                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                    solo = alone and left > 1 and not slot_images and not (not embeddings and self._turn_in_slot(prompt))
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -3014,7 +3017,7 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
+                        if not going_solo and not stop_sent and not slot_images and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
                             self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
                             going_solo = True

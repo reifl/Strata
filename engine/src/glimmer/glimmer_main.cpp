@@ -338,6 +338,81 @@ struct ServeBatchSlot {
     std::chrono::steady_clock::time_point start_tp{};
 };
 
+#if !defined(STRATA_GLIMMER_SYCL)
+// A prompt with pictures for a slot of its own: encoded pictures, the expanded prompt, and what is left to read.
+struct SlotPicturePrompt {
+    std::vector<std::vector<uint16_t>> bf16;
+    std::vector<int> owner;
+    PatchPlan plan;
+    MultimodalPlan mm;
+    int cached = 0;
+
+    // False: err says why (nothing of the engine's caches is touched).
+    bool prepare(GlimmerEngine& engine, const GenCommand& r, int capacity, const std::function<bool()>& cancel,
+                 std::string& err) {
+        if (!engine.has_mmproj()) { err = "no_mmproj"; return false; }
+        if (!plan_patch_segments(r.ids, r.images, plan, err)) return false;
+        const size_t n = r.images.size();
+        std::vector<PreparedImageMeta> meta(n);
+        bf16.resize(n);
+        owner.assign(n, -1);
+        std::map<std::string, int> seen;
+        for (size_t i = 0; i < n; ++i) {
+            const auto it = seen.find(r.images[i]);
+            if (it != seen.end()) {
+                owner[i] = it->second;
+                meta[i] = meta[static_cast<size_t>(it->second)];
+                continue;
+            }
+            uint64_t hash = 0;
+            int tokens = 0;
+            if (!engine.prepare_image(r.images[i], hash, tokens, &bf16[i], err, cancel)) return false;
+            owner[i] = static_cast<int>(i);
+            meta[i] = PreparedImageMeta{hash, tokens};
+            seen[r.images[i]] = static_cast<int>(i);
+        }
+        std::string plan_err;
+        const int room = capacity - r.max_new;
+        if (room <= 0 || !build_multimodal_plan(plan, meta, engine.config().vocab_size, room, mm, plan_err)) {
+            err = "the prompt with image tokens and its " + std::to_string(r.max_new) + " new tokens exceed " +
+                  std::to_string(capacity) + " context positions";
+            return false;
+        }
+        return true;
+    }
+
+    // Reads everything before the last text part into the bound context. False: cancelled.
+    bool read(GlimmerEngine& engine, const std::function<bool()>& cancel, std::vector<int32_t>& tail, int& tail_pos) {
+        int pos = cached;
+        auto go_on = [&](int, int) { return !cancel(); };
+        const size_t end = mm.tail_is_text ? mm.spans.size() - 1 : mm.spans.size();
+        for (size_t s = 0; s < end; ++s) {
+            const MultimodalSpan& sp = mm.spans[s];
+            if (sp.start_pos + sp.len <= cached) continue;
+            if (cancel()) return false;
+            const int skip = std::max(0, cached - sp.start_pos);
+            if (sp.kind == PatchSegmentKind::TextTokens) {
+                engine.prefill_tokens(plan.segments[sp.segment_index].tokens.data() + skip, sp.len - skip, pos, go_on);
+                pos += sp.len - skip;
+            } else {
+                const std::vector<float> emb = unpack_bf16_to_f32(bf16[static_cast<size_t>(owner[sp.image_index])]);
+                engine.ingest_embeddings(emb.data(), sp.len, pos, go_on);
+                pos += sp.len;
+            }
+            if (cancel()) return false;
+        }
+        tail.clear();
+        if (mm.tail_is_text) {
+            const MultimodalSpan& sp = mm.spans.back();
+            const auto& t = plan.segments[sp.segment_index].tokens;
+            tail.assign(t.begin() + std::max(0, cached - sp.start_pos), t.end());
+        }
+        tail_pos = pos;
+        return true;
+    }
+};
+#endif
+
 int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     const auto& cfg = engine.config();
     const auto& ri = engine.runtime_info();
@@ -345,7 +420,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1%s\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1%s%s\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -354,7 +429,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
                 engine.has_mmproj() ? 1 : 0,
-                (engine.concurrent_slots() && n_slots > 1) ? " slot_read=1 pipe_slots=1" : "");
+                (engine.concurrent_slots() && n_slots > 1) ? " slot_read=1 pipe_slots=1" : "",
+                (engine.concurrent_slots() && n_slots > 1 && engine.has_mmproj()) ? " image_slots=1" : "");
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -507,27 +583,90 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     continue;
                 }
                 if (sl.th.joinable()) sl.th.join();
-                const int ctx = engine.acquire_context(r.ids);
+                const bool pictures = !r.images.empty();    // (their context is looked for once the prompt is expanded)
+                const int ctx = pictures ? -1 : engine.acquire_context(r.ids);
                 engine.bind_context(0);
-                if (ctx < 0) {
+                if (ctx < 0 && !pictures) {
                     std::printf("ERR BGEN: slot %d busy\n", bg.slot);
                     std::fflush(stdout);
                     continue;
                 }
                 sl.cancel = false;
                 sl.running = true;
-                emit_done8(0, r.ids.size(), 0.0, 0.0, "continue", 0, 0, 0);
-                std::printf("BADM %d 1\n", bg.slot);
-                std::fflush(stdout);
-                sl.th = std::thread([&engine, &sl, &cfg, ctx, slot = bg.slot, req = bg.req] {
+                if (!pictures) {
+                    emit_done8(0, r.ids.size(), 0.0, 0.0, "continue", 0, 0, 0);
+                    std::printf("BADM %d 1\n", bg.slot);
+                    std::fflush(stdout);
+                }
+                sl.th = std::thread([&engine, &sl, &cfg, ctx = ctx, capacity, slot = bg.slot, req = bg.req]() mutable {
+                    std::vector<int32_t> ids = req.ids;
+                    int pos0 = -1;
+                    const std::vector<int32_t>* pen_ids = nullptr;
+                    const std::vector<int32_t>* whole = nullptr;
+#if !defined(STRATA_GLIMMER_SYCL)
+                    const std::function<bool()> stopped = [&sl] { return sl.cancel.load(); };
+                    SlotPicturePrompt pics;
+                    if (!req.images.empty()) {
+                        // The server waits for the admission lines: they carry the length with the pictures' tokens.
+                        std::string why;
+                        bool ok = false;
+                        try {
+                            ok = pics.prepare(engine, req, capacity, stopped, why);
+                            if (ok && (ctx = engine.acquire_context(pics.mm.expanded_ids)) < 0) {
+                                ok = false;
+                                why = "BGEN: slot " + std::to_string(slot) + " busy";
+                            }
+                        } catch (const CudaError& e) {
+                            std::fprintf(stderr, "FAIL slot %d: %s\n", slot, e.what());
+                            std::fflush(stderr);
+                            std::_Exit(1);
+                        } catch (const std::exception& e) {
+                            ok = false;
+                            why = e.what();
+                        }
+                        if (!ok) {
+                            sl.running = false;
+                            std::printf("ERR %s\n", why.c_str());
+                            std::fflush(stdout);
+                            return;
+                        }
+                        engine.bind_context(ctx);
+                        if (req.cache_prompt && pics.mm.tail_is_text) {
+                            pics.cached = engine.match_cached_prefix(pics.mm.expanded_ids, true,
+                                [&](int m) { return clamp_multimodal_prefix_reuse(pics.mm, m); });
+                        }
+                        if (pics.cached > 0) std::printf("RESUME %d\n", pics.cached);
+                        emit_done8(0, static_cast<size_t>(pics.mm.total_tokens), 0.0, 0.0, "continue", 0, 0, pics.cached);
+                        std::printf("BADM %d 1\n", slot);
+                        std::fflush(stdout);
+                    }
+#endif
                     engine.bind_context(ctx);
                     RunStats st;
                     int n = 0;
                     bool eos = false;
                     const auto t0 = std::chrono::steady_clock::now();
                     std::string fail;
+                    double pic_ms = 0.0;
                     try {
-                        engine.generate(req.ids, req.max_new, to_sample_options(req.smp), req.cache_prompt, st,
+                        bool go = true;
+#if !defined(STRATA_GLIMMER_SYCL)
+                        if (!req.images.empty()) {
+                            go = false;
+                            try {
+                                go = pics.read(engine, stopped, ids, pos0);
+                            } catch (...) {
+                                engine.invalidate_cache();
+                                throw;
+                            }
+                            if (!go) engine.invalidate_cache();
+                            pen_ids = &pics.plan.text_history;
+                            if (pics.mm.tail_is_text) whole = &pics.mm.expanded_ids;
+                            pic_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        }
+#endif
+                        if (go) engine.generate_with_prefix_cache(ids, req.max_new, to_sample_options(req.smp),
+                            req.images.empty() && req.cache_prompt, st,
                             [&](const std::vector<int32_t>& toks) {
                                 std::string o;
                                 for (int32_t t : toks) {
@@ -539,7 +678,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                 std::fflush(stdout);
                                 return !sl.cancel.load();
                             },
-                            -1, [&](int, int, double) { return !sl.cancel.load(); });
+                            pos0, [&](int, int, double) { return !sl.cancel.load(); }, pen_ids, whole);
                     } catch (const CudaError& e) {
                         std::fprintf(stderr, "FAIL slot %d: %s\n", slot, e.what());
                         std::fflush(stderr);
@@ -554,7 +693,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     engine.release_context(ctx);
                     sl.running = false;
                     std::printf("BDONE %d %d %s %.1f read=%.1f drafts=%d:%d\n", slot, n, why,
-                                std::max(0.0, total_ms - st.pp_s * 1000.0), st.pp_s * 1000.0,
+                                std::max(0.0, total_ms - pic_ms - st.pp_s * 1000.0), pic_ms + st.pp_s * 1000.0,
                                 static_cast<int>(st.drafts_offered), static_cast<int>(st.drafts_accepted));
                     std::fflush(stdout);
                 });
@@ -753,14 +892,16 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             int ctx = -1;
             ~SoloCtx() { if (ctx >= 0) { eng.release_context(ctx); eng.bind_context(0); } }
         } solo_ctx{engine};
-        if (pipe_slots) {
-            solo_ctx.ctx = engine.acquire_context(r.ids);
-            if (solo_ctx.ctx < 0) {
-                std::printf("ERR all slots are busy\n");
-                std::fflush(stdout);
-                continue;
-            }
-        }
+        auto take_context = [&](const std::vector<int32_t>& ids) -> bool {
+            if (!pipe_slots) return true;
+            solo_ctx.ctx = engine.acquire_context(ids);
+            if (solo_ctx.ctx >= 0) return true;
+            std::printf("ERR all slots are busy\n");
+            std::fflush(stdout);
+            return false;
+        };
+        // With pictures the cached prompt holds the picture tokens: look for its context once they are known.
+        if (r.images.empty() && !take_context(r.ids)) continue;
 
         bool cancelled = false;
         long long produced = 0;
@@ -883,6 +1024,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     std::fflush(stdout);
                     continue;
                 }
+                if (!take_context(mm_plan.expanded_ids)) continue;
                 mm_total_tokens = mm_plan.total_tokens;
                 reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
                 const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);

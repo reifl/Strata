@@ -1431,6 +1431,7 @@ struct GlimmerEngine::Impl {
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
     NcImageCache image_cache;
+    std::mutex image_mu;
 
     int kMaxChunk = 256;
     int kv_splits_t1 = 64;
@@ -1987,6 +1988,59 @@ struct GlimmerEngine::Impl {
     static void wait_pass(Pass& ps) {
         ps.fut.get();
         GLIMMER_CUDA_CHECK(cudaEventSynchronize(ps.ev_end));
+    }
+
+    // Reads one span of text or picture rows with all cards busy. False: on_chunk stopped it.
+    bool pipe_ingest(const int32_t* token_ids, const float* emb_f32, int T, int pos0,
+                     const std::function<bool(int done, int total)>& on_chunk) {
+        const bool use_dflash = model.df_cfg.enabled;
+        const int H = model.cfg.n_embd;
+        const int tap_start = (use_dflash && draft_sw_win > 0) ? std::max(pos0, pos0 + T - draft_sw_win) : pos0;
+        struct InFlight { PassPtr ps; int done; };
+        std::deque<InFlight> fly;
+        auto drain = [&] {
+            for (auto& f : fly) {
+                try { wait_pass(*f.ps); } catch (...) {}
+            }
+            fly.clear();
+        };
+        try {
+            int off = 0;
+            while (off < T || !fly.empty()) {
+                if (off < T) {
+                    const int pos = pos0 + off;
+                    int chunk = std::min(kMaxChunk, T - off);
+                    const bool need_taps = use_dflash && pos >= tap_start;
+                    if (use_dflash) {
+                        chunk = need_taps ? std::min(chunk, solo_prefill_chunk_cap()) : std::min(chunk, tap_start - pos);
+                        if (need_taps) note_draft_kv_write(pos, chunk);
+                        else cx().draft_kv_valid_from = std::max(cx().draft_kv_valid_from, static_cast<int64_t>(pos) + chunk);
+                    }
+                    auto box = std::make_shared<std::promise<float*>>();
+                    auto taps_f = std::make_shared<std::future<float*>>(box->get_future());
+                    std::function<void()> tail;
+                    if (need_taps) tail = [this, taps_f, chunk, pos] { ingest_taps_on_tail(chunk, pos, taps_f->get()); };
+                    auto ps = submit_pass(token_ids ? token_ids + off : nullptr,
+                                          emb_f32 ? emb_f32 + static_cast<size_t>(off) * static_cast<size_t>(H) : nullptr,
+                                          chunk, pos, LogitMode::None, need_taps, std::move(tail));
+                    box->set_value(ps->taps_dst);
+                    off += chunk;
+                    fly.push_back({ps, off});
+                    if (off < T && fly.size() <= static_cast<size_t>(model.num_gpus + 1)) continue;
+                }
+                const InFlight f = fly.front();
+                fly.pop_front();
+                wait_pass(*f.ps);
+                if (on_chunk && !on_chunk(f.done, T)) {
+                    drain();
+                    return false;
+                }
+            }
+        } catch (...) {
+            drain();
+            throw;
+        }
+        return true;
     }
 
     void check_pipe_error() {
@@ -3321,6 +3375,27 @@ struct GlimmerEngine::Impl {
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
+        if (vision && flags.vision_gpu_fast && flags.vision_gpu_resident && vision->use_gpu()) {
+            // Load the encoder's weights now with a small grey picture, not with the first request.
+            constexpr int kSide = 224;
+            std::vector<uint8_t> bmp(54u + 3u * kSide * kSide, 128);
+            std::fill(bmp.begin(), bmp.begin() + 54, uint8_t{0});
+            auto put32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) bmp[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
+            bmp[0] = 'B';
+            bmp[1] = 'M';
+            put32(2, static_cast<uint32_t>(bmp.size()));
+            put32(10, 54);
+            put32(14, 40);
+            put32(18, kSide);
+            put32(22, kSide);
+            bmp[26] = 1;
+            bmp[28] = 24;
+            VisionImageResult warm;
+            std::string werr;
+            if (!vision->encode_image_bytes(bmp.data(), bmp.size(), warm, werr)) {
+                std::fprintf(stderr, "[glimmer] vision warm-up failed: %s\n", werr.c_str());
+            }
+        }
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
         //     gets zero capture/instantiation overhead inside decode_s.
         if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
@@ -8634,6 +8709,8 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
                                   std::vector<uint16_t>* out_bf16, std::string& err,
                                   const std::function<bool()>& should_cancel) {
+    // Slots may bring pictures at the same time: one after the other (cache and encoder are shared).
+    std::lock_guard<std::mutex> img_lk(impl_->image_mu);
     out_hash = 0;
     out_tokens = 0;
     if (out_bf16) out_bf16->clear();
@@ -8725,6 +8802,13 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         impl_->cx().draft_kv_valid_from = df_resume;
     }
     impl_->ensure_kv_mapped(pos0 + T);
+    if (impl_->pipe) {
+        if (!impl_->pipe_ingest(token_ids, nullptr, T, pos0, on_chunk)) return;
+        if (pos0 == 0) impl_->cx().kv_corrupted = false;
+        impl_->cx().kv_valid_end = pos0 + T;
+        inv_guard.disarm();
+        return;
+    }
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
     for (int off = 0; off < T; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, T - off);
@@ -8775,6 +8859,13 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         impl_->cx().draft_kv_valid_from = df_resume;
     }
     impl_->ensure_kv_mapped(pos0 + T);
+    if (impl_->pipe) {
+        if (!impl_->pipe_ingest(nullptr, emb_f32, T, pos0, on_chunk)) return;
+        if (pos0 == 0) impl_->cx().kv_corrupted = false;
+        impl_->cx().kv_valid_end = pos0 + T;
+        inv_guard.disarm();
+        return;
+    }
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
     for (int off = 0; off < T; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, T - off);

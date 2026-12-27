@@ -1748,39 +1748,55 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         mv.layers = lviews.data();
 
         vision_detail::GpuResult gres;
+        bool fast_ok = false;
         {
             std::lock_guard<std::mutex> lk(impl_->gpu_mu);
-            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
-                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
-                return false;
+            std::string fast_err;
+            fast_ok = vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
+                                                        trace != nullptr, impl_->gpu_state, gres, fast_err);
+            if (!fast_ok) {
+                if (!vision_detail::cuda_vision_available()) {
+                    err = fast_err;
+                    return false;
+                }
+                // Give the memory back and let the default path answer this image.
+                impl_->gpu_state.reset();
+                std::fprintf(stderr, "[glimmer] vision fast path failed (%s), using the default path\n",
+                             fast_err.c_str());
             }
         }
-        const int nx = grid_w / M;
-        const int ny = grid_h / M;
-        out.n_tokens = nx * ny;
-        out.nx = nx;
-        out.ny = ny;
-        out.proj_dim = impl_->mm2.n_out;
-        out.emb = std::move(gres.proj_out);
-        if (trace) {
-            trace->grid = max_grid;
-            trace->grid_w = grid_w;
-            trace->grid_h = grid_h;
-            trace->n_patches = n_patches;
-            trace->n_embd = H;
-            trace->n_layers = impl_->n_layers;
-            trace->mid_layer = impl_->n_layers / 2;
-            trace->final_layer = impl_->n_layers - 1;
-            trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
-            layer_norm_batch_mt(pool, x.data(), mv.pre_ln_w, mv.pre_ln_b,
-                                trace->patch_out.data(), n_patches, H, impl_->eps);
-            trace->layer0_out = std::move(gres.layer0_out);
-            trace->mid_out = std::move(gres.mid_out);
-            trace->final_out = std::move(gres.final_out);
-            trace->merged_out = std::move(gres.merged_out);
-            trace->proj_out = out.emb;
+        if (fast_ok) {
+            const int nx = grid_w / M;
+            const int ny = grid_h / M;
+            out.n_tokens = nx * ny;
+            out.nx = nx;
+            out.ny = ny;
+            out.proj_dim = impl_->mm2.n_out;
+            out.emb = std::move(gres.proj_out);
+            if (trace) {
+                trace->grid = max_grid;
+                trace->grid_w = grid_w;
+                trace->grid_h = grid_h;
+                trace->n_patches = n_patches;
+                trace->n_embd = H;
+                trace->n_layers = impl_->n_layers;
+                trace->mid_layer = impl_->n_layers / 2;
+                trace->final_layer = impl_->n_layers - 1;
+                trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
+                layer_norm_batch_mt(pool, x.data(), mv.pre_ln_w, mv.pre_ln_b,
+                                    trace->patch_out.data(), n_patches, H, impl_->eps);
+                trace->layer0_out = std::move(gres.layer0_out);
+                trace->mid_out = std::move(gres.mid_out);
+                trace->final_out = std::move(gres.final_out);
+                trace->merged_out = std::move(gres.merged_out);
+                trace->proj_out = out.emb;
+            }
+            const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            std::fprintf(stderr,
+                         "[glimmer] vision encode: %dx%d -> %dx%d (%dx%d=%d patches, %dx%d=%d tokens) in %.2fs (backend=gpu-fast)\n",
+                         img_w, img_h, out_w, out_h, grid_w, grid_h, n_patches, nx, ny, nx * ny, elapsed_s);
+            return true;
         }
-        return true;
     }
 
     auto apply_rope_2d = [&](float* buf) {
