@@ -74,6 +74,7 @@ struct GlimmerEngineOptions {
     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
+    std::vector<int> layer_cuts;            // --split-layer a,b,c: first layer of card 1, 2, 3
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;
     bool disable_tc16 = false;
@@ -113,7 +114,7 @@ struct EngineRuntimeInfo {
     bool suffix_enabled = false;
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
-    size_t vram_bytes[2] = {0, 0};
+    size_t vram_bytes[4] = {};
     size_t host_ffn_bytes = 0;
 };
 
@@ -212,6 +213,15 @@ public:
 
     // Cancel and release an active slot cleanly (deferred page release post-sync).
     void batch_cancel(int slot);
+
+    // Several cards with several slots: every slot is a full solo context (own KV, drafter, conversation), and generate()
+    // may run for each of them on its own thread at the same time.
+    bool concurrent_slots() const;
+    // Picks a free context for this prompt (the one that holds most of it, else the one unused longest) and binds it to
+    // the calling thread; -1 = none free. bind_context binds a picked one to another thread.
+    int acquire_context(const std::vector<int32_t>& prompt_ids);
+    void bind_context(int ctx);
+    void release_context(int ctx);
 
     // Number of currently active batch slots.
     int batch_active_count() const;

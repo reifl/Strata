@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <atomic>
 #include <string>
 #include <thread>
 #include <vector>
@@ -344,7 +345,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1%s\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -352,13 +353,31 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                (engine.concurrent_slots() && n_slots > 1) ? " slot_read=1 pipe_slots=1" : "");
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
     auto in = Lines::start();
     std::string line;
     bool eof_seen = false;
+
+    // Several cards: every slot generates on its own thread, reading its prompt there too.
+    struct SlotThread {
+        std::thread th;
+        std::atomic<bool> running{false};
+        std::atomic<bool> cancel{false};
+    };
+    const bool pipe_slots = engine.concurrent_slots() && n_slots > 1;
+    std::vector<std::unique_ptr<SlotThread>> pslots;
+    for (int s = 0; s < n_slots; ++s) pslots.push_back(std::make_unique<SlotThread>());
+    struct JoinSlots {
+        std::vector<std::unique_ptr<SlotThread>>& v;
+        ~JoinSlots() {
+            for (auto& p : v) p->cancel = true;
+            for (auto& p : v) if (p->th.joinable()) p->th.join();
+        }
+    } join_slots{pslots};
 
     auto elapsed_ms_since = [](std::chrono::steady_clock::time_point tp) -> double {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
@@ -440,6 +459,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 std::fflush(stdout);
                 continue;
             }
+            if (pipe_slots) {
+                pslots[static_cast<size_t>(slot)]->cancel = true;
+                continue;
+            }
             cancel_slot(slot, "cancel");
             continue;
         }
@@ -468,6 +491,73 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             if (bad) {
                 std::printf("ERR BGEN: token outside vocabulary\n");
                 std::fflush(stdout);
+                continue;
+            }
+            if (pipe_slots) {
+                SlotThread& sl = *pslots[static_cast<size_t>(bg.slot)];
+                if (sl.running) {
+                    std::printf("ERR BGEN: slot %d busy\n", bg.slot);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (static_cast<int64_t>(r.ids.size()) + r.max_new > capacity) {
+                    std::printf("ERR the prompt and its %d new tokens need %lld of %d context positions\n", r.max_new,
+                                static_cast<long long>(r.ids.size()) + r.max_new, capacity);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (sl.th.joinable()) sl.th.join();
+                const int ctx = engine.acquire_context(r.ids);
+                engine.bind_context(0);
+                if (ctx < 0) {
+                    std::printf("ERR BGEN: slot %d busy\n", bg.slot);
+                    std::fflush(stdout);
+                    continue;
+                }
+                sl.cancel = false;
+                sl.running = true;
+                emit_done8(0, r.ids.size(), 0.0, 0.0, "continue", 0, 0, 0);
+                std::printf("BADM %d 1\n", bg.slot);
+                std::fflush(stdout);
+                sl.th = std::thread([&engine, &sl, &cfg, ctx, slot = bg.slot, req = bg.req] {
+                    engine.bind_context(ctx);
+                    RunStats st;
+                    int n = 0;
+                    bool eos = false;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    std::string fail;
+                    try {
+                        engine.generate(req.ids, req.max_new, to_sample_options(req.smp), req.cache_prompt, st,
+                            [&](const std::vector<int32_t>& toks) {
+                                std::string o;
+                                for (int32_t t : toks) {
+                                    o += "BT " + std::to_string(slot) + " " + std::to_string(t) + "\n";
+                                    ++n;
+                                    if (t == cfg.eos_id || t == cfg.eot_id) eos = true;
+                                }
+                                std::fwrite(o.data(), 1, o.size(), stdout);
+                                std::fflush(stdout);
+                                return !sl.cancel.load();
+                            },
+                            -1, [&](int, int, double) { return !sl.cancel.load(); });
+                    } catch (const CudaError& e) {
+                        std::fprintf(stderr, "FAIL slot %d: %s\n", slot, e.what());
+                        std::fflush(stderr);
+                        std::_Exit(1);
+                    } catch (const std::exception& e) {
+                        fail = e.what();
+                        std::fprintf(stderr, "[glimmer] slot %d error: %s\n", slot, e.what());
+                    }
+                    const double total_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    const char* why = eos ? "stop" : (sl.cancel || !fail.empty()) ? "cancel" : "length";
+                    engine.release_context(ctx);
+                    sl.running = false;
+                    std::printf("BDONE %d %d %s %.1f read=%.1f drafts=%d:%d\n", slot, n, why,
+                                std::max(0.0, total_ms - st.pp_s * 1000.0), st.pp_s * 1000.0,
+                                static_cast<int>(st.drafts_offered), static_cast<int>(st.drafts_accepted));
+                    std::fflush(stdout);
+                });
                 continue;
             }
             try {
@@ -656,6 +746,20 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         capacity);
             std::fflush(stdout);
             continue;
+        }
+
+        struct SoloCtx {
+            GlimmerEngine& eng;
+            int ctx = -1;
+            ~SoloCtx() { if (ctx >= 0) { eng.release_context(ctx); eng.bind_context(0); } }
+        } solo_ctx{engine};
+        if (pipe_slots) {
+            solo_ctx.ctx = engine.acquire_context(r.ids);
+            if (solo_ctx.ctx < 0) {
+                std::printf("ERR all slots are busy\n");
+                std::fflush(stdout);
+                continue;
+            }
         }
 
         bool cancelled = false;
@@ -1524,7 +1628,7 @@ void print_usage() {
               << "  strata-glimmer --info MODEL.gguf [--kv]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
-              << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
+              << "                 [--gpus 1|2|3|4] [--capacity|--ctx N] [--split-layer N[,N,N]]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
@@ -1603,7 +1707,11 @@ int main(int argc, char** argv) {
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
                 opts.max_context = std::stoi(argv[++i]);
             } else if (a == "--split-layer" && i + 1 < argc) {
-                opts.split_layer = std::max(0, std::stoi(argv[++i]));
+                opts.layer_cuts.clear();
+                std::stringstream cuts(argv[++i]);
+                for (std::string c; std::getline(cuts, c, ',');) opts.layer_cuts.push_back(std::stoi(c));
+                opts.split_layer = opts.layer_cuts.size() == 1 ? std::max(0, opts.layer_cuts[0]) : 0;
+                if (opts.layer_cuts.size() == 1 && opts.layer_cuts[0] <= 0) opts.layer_cuts.clear();
             } else if (a == "--kv") {
                 if (info_mode && (i + 1 >= argc || argv[i + 1][0] == '-')) {
                     info_kv = true;

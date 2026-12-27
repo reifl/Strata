@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace strata::glimmer {
 
@@ -27,6 +28,7 @@ inline constexpr int kGlimmerFfnGroups = 78;
 inline constexpr int kGlimmerKvHeads = 2;
 inline constexpr int kGlimmerHeadDim = 128;
 inline constexpr int kGlimmerSwaWindow = 2048;
+inline constexpr int kGlimmerMaxGpus = 4;
 inline constexpr int kGlimmerGlobalPageTokens = 64;
 
 inline constexpr uint64_t kMiB = 1024ull * 1024ull;
@@ -288,7 +290,7 @@ inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma) no
 }
 
 struct GlimmerPlacementRequest {
-    uint64_t vram_bytes[2] = {0, 0};
+    uint64_t vram_bytes[kGlimmerMaxGpus] = {};
     int n_gpus = 1;
     int sm_major = 12;
     int sm_minor = 0;
@@ -335,7 +337,15 @@ struct GlimmerPlacementPlan {
     uint64_t vram_safety_reserve_bytes = 0;
     uint64_t pinned_soft_reserve_bytes = 640ull * kMiB;
     uint64_t pinned_hard_reserve_bytes = 160ull * kMiB;
-    uint64_t usable_vram_bytes[2] = {0, 0};
+    uint64_t usable_vram_bytes[kGlimmerMaxGpus] = {};
+    // Card d holds layers [layer_cuts[d], layer_cuts[d + 1]) (filled for 3 and 4 cards; 1 and 2 cards use split_layer).
+    std::array<int, kGlimmerMaxGpus + 1> layer_cuts{};
+
+    uint64_t total_usable_vram_bytes() const noexcept {
+        uint64_t t = 0;
+        for (uint64_t v : usable_vram_bytes) t += v;
+        return t;
+    }
 
     // KV configuration.
     GlimmerKvFormat swa_kv_format = GlimmerKvFormat::Fp16;
@@ -394,10 +404,66 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
     return static_cast<uint64_t>(bytes + 0.5);
 }
 
+// Layer cuts for 3 and 4 cards. Prompt chunks run through the cards as a pipeline, so the slowest card sets the pace:
+// among the cuts that fit every card (weights, global and SWA KV, scratch, head + drafter on the last card, the image
+// encoder on card 0), take the one with the fewest layers on the fullest card, then the most even memory use.
+inline void plan_multi_gpu_cuts(const GlimmerPlacementRequest& req, GlimmerPlacementPlan& plan,
+                                const std::array<uint64_t, kGlimmerLayers>& ffn_b,
+                                const std::array<uint64_t, kGlimmerLayers>& non_ffn_b, int n_gpus) {
+    const uint64_t global_layer_kv = plan.global_kv_vram_bytes / static_cast<uint64_t>(kGlimmerGlobalLayers);
+    const uint64_t swa_layer_kv = plan.swa_kv_bytes / static_cast<uint64_t>(kGlimmerLayers - kGlimmerGlobalLayers);
+    std::array<uint64_t, kGlimmerLayers + 1> pre{};
+    for (int l = 0; l < kGlimmerLayers; ++l) {
+        const uint64_t cpu_b = (ffn_b[l] * static_cast<uint64_t>(plan.cpu_ffn_groups[l])) /
+                               static_cast<uint64_t>(kGlimmerFfnGroups);
+        pre[l + 1] = pre[l] + non_ffn_b[l] + (ffn_b[l] - cpu_b) + ((l % 4 == 3) ? global_layer_kv : swa_layer_kv);
+    }
+    const uint64_t scratch = estimate_prefill_scratch_bytes(plan.prefill_chunk);
+    const uint64_t tail_extra = req.head_and_norms_bytes +
+        (plan.draft_enabled ? req.draft_bytes + (plan.selector_on_host ? 0ull : req.selector_bytes) : 0ull);
+    const uint64_t vision_extra = (plan.vision_mode == GlimmerVisionMode::GpuLazy) ? req.vision_gpu_bytes : 0ull;
+    // With several slots the last card also drafts and verifies for all of them: about the work of four layers
+    // (measured with 4 slots on 4x RTX 3090: cuts 14,28,42 answer faster than 13,26,39).
+    const int tail_work = (plan.parallel > 1 && plan.draft_enabled) ? 4 : 0;
+    struct Best { double over = 1e30; int max_layers = 1 << 20; double max_mem = 1e30; int from = -1; };
+    auto better = [](const Best& a, const Best& b) {
+        if (a.over != b.over) return a.over < b.over;
+        if (a.max_layers != b.max_layers) return a.max_layers < b.max_layers;
+        return a.max_mem < b.max_mem;
+    };
+    std::vector<std::array<Best, kGlimmerLayers + 1>> dp(static_cast<size_t>(n_gpus) + 1);
+    dp[0][0] = Best{0.0, 0, 0.0, 0};
+    for (int d = 0; d < n_gpus; ++d) {
+        for (int a = 0; a < kGlimmerLayers; ++a) {
+            const Best& src = dp[static_cast<size_t>(d)][static_cast<size_t>(a)];
+            if (src.from < 0) continue;
+            for (int b = a + 1; b <= kGlimmerLayers; ++b) {
+                const uint64_t need = pre[b] - pre[a] + scratch + (d == 0 ? vision_extra : 0ull) +
+                                      (d == n_gpus - 1 ? tail_extra : 0ull);
+                const double frac = static_cast<double>(need) /
+                                    static_cast<double>(std::max<uint64_t>(1ull, plan.usable_vram_bytes[d]));
+                Best c;
+                c.over = std::max(src.over, frac > 1.0 ? frac : 0.0);
+                c.max_layers = std::max(src.max_layers, b - a + (d == n_gpus - 1 ? tail_work : 0));
+                c.max_mem = std::max(src.max_mem, frac);
+                c.from = a;
+                Best& dst = dp[static_cast<size_t>(d) + 1][static_cast<size_t>(b)];
+                if (dst.from < 0 || better(c, dst)) dst = c;
+            }
+        }
+    }
+    int at = kGlimmerLayers;
+    for (int d = n_gpus; d > 0; --d) {
+        plan.layer_cuts[static_cast<size_t>(d)] = at;
+        at = dp[static_cast<size_t>(d)][static_cast<size_t>(at)].from;
+    }
+    plan.layer_cuts[0] = 0;
+}
+
 // Computes the whole-PC placement plan without silently shrinking ctx or parallel.
 inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest& req) {
     GlimmerPlacementPlan plan;
-    const int n_gpus = std::clamp(req.n_gpus, 1, 2);
+    const int n_gpus = std::clamp(req.n_gpus, 1, kGlimmerMaxGpus);
     plan.ctx = std::clamp(req.requested_ctx, 4096, 1048576);
     plan.parallel = std::clamp(req.requested_parallel, 1, 64);
 
@@ -423,7 +489,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
         }
     }
-    const uint64_t total_usable_vram = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
+    const uint64_t total_usable_vram = plan.total_usable_vram_bytes();
 
     // 2. Host Selector placement (<= 16 GB VRAM discrete).
     if (!req.is_uma && req.vram_bytes[0] > 0 && req.vram_bytes[0] <= 16ull * kGiB + 512ull * kMiB) {
@@ -480,13 +546,16 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     // 6. Compute base non-FFN, non-SWA, non-global-KV VRAM cost (before chunk scaling).
     const uint64_t fixed_no_swa_scratch =
         req.head_and_norms_bytes + sum_non_ffn +
-        (plan.draft_enabled ? (req.draft_bytes + (plan.selector_on_host ? 0ull : req.selector_bytes)) : 0ull);
+        (plan.draft_enabled ? (req.draft_bytes + (plan.selector_on_host ? 0ull : req.selector_bytes)) : 0ull) +
+        // Cards 3 and 4 bring their own prefill scratch (a flat allowance; two cards keep the tuned accounting).
+        static_cast<uint64_t>(std::max(0, n_gpus - 2)) * 1536ull * kMiB;
 
     // 7. Compact SWA ring size (2048 + chunk) & auto SWA KV format.
     // Keep SWA KV in FP16 whenever parallel <= 32 AND total usable VRAM permits >= 3 GiB of
     // global KV pool after FP16 SWA (avoids Q8_0 1-ULP chunk rounding drift at C=32 on 32 GB GPUs).
     // Only drop SWA to Q8_0 when parallel > 32 or VRAM is tight.
-    plan.prefill_chunk = (plan.parallel > 1) ? plan.tuning.preferred_batch_chunk
+    plan.prefill_chunk = (plan.parallel > 1 && n_gpus > 1) ? 1024
+                       : (plan.parallel > 1) ? plan.tuning.preferred_batch_chunk
                                              : plan.tuning.default_prefill_chunk;
     // On tight discrete cards (<= 13 GiB usable), compact solo prefill chunk to 128 when 256 would spill FFN.
     if (plan.parallel == 1 && !req.is_uma && total_usable_vram <= 13ull * kGiB &&
@@ -805,6 +874,9 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             }
         }
         plan.split_layer = best_cut;
+    } else if (n_gpus > 2) {
+        plan_multi_gpu_cuts(req, plan, ffn_b, non_ffn_b, n_gpus);
+        plan.split_layer = plan.layer_cuts[1];
     } else {
         plan.split_layer = kGlimmerLayers;
     }
