@@ -1406,6 +1406,9 @@ struct GlimmerEngine::Impl {
     static constexpr int kMaxGpus = 4;
     static constexpr int kProgressRing = 16;
     static constexpr int kEmbRing = 8;
+    static constexpr int kShortRows = 256;     // pipeline: passes up to this width go ahead of the prompt chunks
+    static constexpr int kEmbShort = 4;        // further buffers of kShortRows rows, so that short passes never wait for a chunk's
+    static constexpr int kStageShort = 8;
     static constexpr int kTapRows = 512;     // pipeline: rows of a prompt chunk that also feeds the drafter
     static constexpr int kTapPool = 4;
     static constexpr int kMaxSoloVerify = 64;   // Wide-64 linear suffix max verify width
@@ -1530,8 +1533,8 @@ struct GlimmerEngine::Impl {
     PinnedBuf<int32_t> h_out_acc;
     bool h_emb_busy = false;
     int h_emb_busy_dev = 0;
-    PinnedBuf<float> h_pp_emb[kEmbRing];
-    CudaEventGuard ev_pp_emb[kEmbRing];
+    PinnedBuf<float> h_pp_emb[kEmbRing + kEmbShort];
+    CudaEventGuard ev_pp_emb[kEmbRing + kEmbShort];
     bool pp_emb_busy[kEmbRing] = {};
     int pp_emb_next = 0;
     std::vector<float> h_logits;
@@ -1602,7 +1605,7 @@ struct GlimmerEngine::Impl {
         int pending_dev = -1;                   // destination card of the last use, -1 = free, kStageSent = on its way
     };
     static constexpr int kStageSent = -2;
-    StageSlot stage_ring[kMaxGpus][kStageRing];
+    StageSlot stage_ring[kMaxGpus][kStageRing + kStageShort];
     int stage_next[kMaxGpus] = {};
     bool p2p_ok = false;
     CudaEventGuard ev_tap[kMaxGpus];
@@ -1781,30 +1784,78 @@ struct GlimmerEngine::Impl {
     // One thread cannot feed four cards (each prompt chunk is thousands of launches, and a full stream queue blocks the
     // caller). So every card has a worker, the only thread that queues work on it. A pass runs through the workers card by
     // card; whatever must see the pass's logits runs on the last worker right behind it (tail_fn).
+    //
+    // Two classes of jobs. A prompt chunk (over kShortRows rows) takes a card for hundreds of milliseconds; the verify and
+    // draft rounds of running answers and short prompts take a few. So short jobs go first, and a chunk lets them in
+    // between two of its layers (pipe_yield). Jobs of one context always keep their order.
+    struct Job {
+        std::function<void()> fn;
+        SlotCtx* ctx = nullptr;
+        bool is_short = false;
+        cudaEvent_t input = nullptr;           // recorded by the card before; a card with other work does not wait for it
+    };
+    static constexpr int kMaxShortRun = 4;     // short jobs in a row while a prompt chunk waits
     struct Worker {
         std::thread th;
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<std::function<void()>> q;
+        std::deque<Job> shorts, chunks;
+        SlotCtx* chunk_ctx = nullptr;          // context of the running job from `chunks`
         bool quit = false;
+
+        // Caller holds mu. The first short job whose input is there and that has no earlier job of its context before it.
+        bool take_short(Job& out) {
+            for (size_t i = 0; i < shorts.size(); ++i) {
+                bool ok = true;
+                for (size_t j = 0; j < i && ok; ++j) ok = shorts[j].ctx != shorts[i].ctx;
+                if (ok && shorts[i].input) {
+                    const cudaError_t e = cudaEventQuery(shorts[i].input);
+                    if (e == cudaErrorNotReady) { (void)cudaGetLastError(); ok = false; }   // any other error: the job reports it
+                }
+                if (!ok) continue;
+                out = std::move(shorts[i]);
+                shorts.erase(shorts.begin() + static_cast<std::ptrdiff_t>(i));
+                return true;
+            }
+            return false;
+        }
         void start(int dev) {
             th = std::thread([this, dev] {
                 cudaSetDevice(dev);
+                int run = 0;
                 for (;;) {
-                    std::function<void()> fn;
+                    Job job;
+                    bool from_chunks = false;
                     {
                         std::unique_lock<std::mutex> lk(mu);
-                        cv.wait(lk, [this] { return quit || !q.empty(); });
-                        if (q.empty()) return;
-                        fn = std::move(q.front());
-                        q.pop_front();
+                        cv.wait(lk, [this] { return quit || !shorts.empty() || !chunks.empty(); });
+                        if (shorts.empty() && chunks.empty()) return;
+                        if (!((chunks.empty() || run < kMaxShortRun) && take_short(job))) {
+                            std::deque<Job>& q = chunks.empty() ? shorts : chunks;
+                            from_chunks = !chunks.empty();
+                            job = std::move(q.front());
+                            q.pop_front();
+                        }
+                        if (from_chunks) chunk_ctx = job.ctx;
+                        run = from_chunks ? 0 : run + 1;
                     }
-                    fn();
+                    job.fn();
+                    if (from_chunks) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        chunk_ctx = nullptr;
+                    }
                 }
             });
         }
-        void post(std::function<void()> fn) {
-            { std::lock_guard<std::mutex> lk(mu); q.push_back(std::move(fn)); }
+        void post(Job job) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (job.is_short) {            // never past an earlier chunk of its own context
+                    job.is_short = chunk_ctx != job.ctx;
+                    for (const Job& c : chunks) job.is_short = job.is_short && c.ctx != job.ctx;
+                }
+                (job.is_short ? shorts : chunks).push_back(std::move(job));
+            }
             cv.notify_one();
         }
         void stop() {
@@ -1813,6 +1864,12 @@ struct GlimmerEngine::Impl {
             if (th.joinable()) th.join();
         }
     };
+    // Rows that live from one layer to the next. Short passes have their own, so a chunk's stay as they are.
+    struct LayerRows { float* res = nullptr; float* x_norm = nullptr; };
+    LayerRows chunk_rows[kMaxGpus], short_rows[kMaxGpus];
+    CudaEventGuard ev_chunk[kMaxGpus];         // end of the newest queued layer of a prompt chunk
+    bool chunk_queued[kMaxGpus] = {};
+    bool short_first = true;                   // GLIMMER_PIPE_SHORT_FIRST=0: strictly in order
     bool pipe = false;
     Worker workers[kMaxGpus];
     std::mutex pipe_err_mu;
@@ -1825,7 +1882,7 @@ struct GlimmerEngine::Impl {
 
     std::mutex emb_mu;
     std::condition_variable emb_cv;
-    int emb_state[kEmbRing] = {};              // 0 free, 1 being filled or queued, 2 upload recorded
+    int emb_state[kEmbRing + kEmbShort] = {};              // 0 free, 1 being filled or queued, 2 upload recorded
 
     std::mutex stage_mu;
     std::condition_variable stage_cv;
@@ -1846,11 +1903,13 @@ struct GlimmerEngine::Impl {
     };
     using PassPtr = std::shared_ptr<Pass>;
 
-    int acquire_emb() {
+    int acquire_emb(int T) {
+        const int first = T <= kShortRows ? kEmbRing : 0;
+        const int last = T <= kShortRows ? kEmbRing + kEmbShort : kEmbRing;
         std::unique_lock<std::mutex> lk(emb_mu);
         for (;;) {
             int recorded = -1;
-            for (int i = 0; i < kEmbRing; ++i) {
+            for (int i = first; i < last; ++i) {
                 if (emb_state[i] == 0) { emb_state[i] = 1; return i; }
                 if (emb_state[i] == 2) {
                     if (cudaEventQuery(ev_pp_emb[i].ev) == cudaSuccess) { emb_state[i] = 1; return i; }
@@ -1879,13 +1938,23 @@ struct GlimmerEngine::Impl {
     }
 
     StageSlot* stage_send(int src_dev, const float* src, int n_rows) {
-        StageSlot& sl = stage_ring[src_dev][stage_next[src_dev]];
-        stage_next[src_dev] = (stage_next[src_dev] + 1) % kStageRing;
+        const int first = n_rows <= kShortRows ? kStageRing : 0;
+        const int count = n_rows <= kShortRows ? kStageShort : kStageRing;
+        int pick = -1;
         auto& sw = ws[src_dev];
         {
+            // Any buffer whose receiver has queued the upload; the receiver does not take them in order.
             std::unique_lock<std::mutex> lk(stage_mu);
-            stage_cv.wait(lk, [&] { return sl.pending_dev != kStageSent; });   // its receiver has queued the upload
+            stage_cv.wait(lk, [&] {
+                for (int i = 0; i < count && pick < 0; ++i) {
+                    const int k = first + (stage_next[src_dev] + i) % count;
+                    if (stage_ring[src_dev][k].pending_dev != kStageSent) pick = k;
+                }
+                return pick >= 0;
+            });
         }
+        stage_next[src_dev] = pick - first + 1;
+        StageSlot& sl = stage_ring[src_dev][pick];
         if (sl.pending_dev >= 0) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(sw.stream, sl.ev_in[sl.pending_dev].ev, 0));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(sl.buf.get(), src,
                                            static_cast<size_t>(n_rows) * static_cast<size_t>(model.cfg.n_embd) * sizeof(float),
@@ -1927,13 +1996,62 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    bool is_short(int T) const { return short_first && T <= kShortRows; }
+
+    void bind_pass(int d, Pass& ps) {
+        auto& w = ws[d];
+        const LayerRows& rows = ps.T <= kShortRows ? short_rows[d] : chunk_rows[d];
+        w.res = rows.res;
+        w.x_norm = rows.x_norm;
+        bind_ctx(d, *ps.ctx);
+        cur_pos0 = ps.pos0;
+        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, ps.pos0);
+    }
+
+    // On worker d, before a layer of a prompt chunk: wait until the card has done the layer before it, and run the short
+    // jobs that come in meanwhile. So a short job never has more than one layer ahead of it on the card. The card is not
+    // idle for longer than one poll: queueing a layer is much faster than computing it.
+    int run_shorts(int d) {
+        if (!short_first) return 0;
+        Worker& wk = workers[d];
+        int run = 0;
+        for (;;) {
+            bool done = true;
+            if (chunk_queued[d]) {
+                const cudaError_t e = cudaEventQuery(ev_chunk[d].ev);
+                if (e == cudaErrorNotReady) { (void)cudaGetLastError(); done = false; }
+                else GLIMMER_CUDA_CHECK(e);
+            }
+            Job job;
+            {
+                std::unique_lock<std::mutex> lk(wk.mu);
+                if (run >= kMaxShortRun || !wk.take_short(job)) {
+                    if (done) return run;
+                    wk.cv.wait_for(lk, std::chrono::microseconds(50));
+                    continue;
+                }
+            }
+            job.fn();
+            ++run;
+        }
+    }
+
+    // Between two layers of the chunk ps: only its residual and the next layer's input (chunk_rows) are live.
+    void pipe_yield(int d, Pass& ps) {
+        auto& w = ws[d];
+        if (!short_first || w.q8_1_valid || w.x_f16_fmt != ActBufFormat::Invalid) return;
+        if (run_shorts(d) == 0) return;
+        bind_pass(d, ps);
+        w.q8_1_valid = false;
+        w.x_f16_fmt = ActBufFormat::Invalid;
+    }
+
     void run_stage(const PassPtr& ps, int d) {
         try {
             auto& w = ws[d];
             const size_t H = static_cast<size_t>(model.cfg.n_embd);
-            bind_ctx(d, *ps->ctx);
-            cur_pos0 = ps->pos0;
-            kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, ps->pos0);
+            if (ps->T > kShortRows) run_shorts(d);
+            bind_pass(d, *ps);
             if (d == 0) {
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.res, h_pp_emb[ps->emb].get(),
                                                    static_cast<size_t>(ps->T) * H * sizeof(float),
@@ -1945,7 +2063,7 @@ struct GlimmerEngine::Impl {
             forward_target_body(ps->T, ps->lm, ps->taps, ps.get(), d);
             if (d + 1 < model.num_gpus) {
                 ps->hop = stage_send(d, w.res, ps->T);
-                workers[d + 1].post([this, ps, d] { run_stage(ps, d + 1); });
+                workers[d + 1].post({[this, ps, d] { run_stage(ps, d + 1); }, ps->ctx, is_short(ps->T), ps->hop->ev_out.ev});
                 return;
             }
             if (ps->tail_fn) ps->tail_fn();
@@ -1973,7 +2091,7 @@ struct GlimmerEngine::Impl {
         c.ev_next = (c.ev_next + 1) % kProgressRing;
         if (ps->taps) ps->taps_dst = acquire_taps(c, T);
         c.last_taps = ps->taps_dst;
-        ps->emb = acquire_emb();
+        ps->emb = acquire_emb(T);
         if (token_ids) {
             model.dequant_embeddings_to_f32(token_ids, T, h_pp_emb[ps->emb].get());
         } else {
@@ -1981,7 +2099,7 @@ struct GlimmerEngine::Impl {
                         static_cast<size_t>(T) * static_cast<size_t>(model.cfg.n_embd) * sizeof(float));
         }
         note_target_kv_write(pos0, T);
-        workers[0].post([this, ps] { run_stage(ps, 0); });
+        workers[0].post({[this, ps] { run_stage(ps, 0); }, ps->ctx, is_short(T)});
         return ps;
     }
 
@@ -2048,10 +2166,10 @@ struct GlimmerEngine::Impl {
         if (pipe_err) std::rethrow_exception(pipe_err);
     }
 
-    void post_tail(std::function<void()> fn) {
+    void post_tail(std::function<void()> fn, bool shorts = true, cudaEvent_t input = nullptr) {
         SlotCtx* c = &cx();
         const int td = model.num_gpus - 1;
-        workers[td].post([this, c, td, fn = std::move(fn)] {
+        workers[td].post({[this, c, td, fn = std::move(fn)] {
             try {
                 bind_ctx(td, *c);
                 fn();
@@ -2059,7 +2177,7 @@ struct GlimmerEngine::Impl {
                 std::lock_guard<std::mutex> lk(pipe_err_mu);
                 if (!pipe_err) pipe_err = std::current_exception();
             }
-        });
+        }, c, short_first && shorts, input});
     }
 
     void run_tail(const std::function<void()>& fn) {
@@ -2067,7 +2185,7 @@ struct GlimmerEngine::Impl {
         auto fut = pr.get_future();
         SlotCtx* c = &cx();
         const int td = model.num_gpus - 1;
-        workers[td].post([&, c, td] {
+        workers[td].post({[&, c, td] {
             try {
                 bind_ctx(td, *c);
                 fn();
@@ -2075,7 +2193,7 @@ struct GlimmerEngine::Impl {
             } catch (...) {
                 pr.set_exception(std::current_exception());
             }
-        });
+        }, c, short_first});
         fut.get();
     }
 
@@ -2705,24 +2823,27 @@ struct GlimmerEngine::Impl {
             ev_tap_done.create(model.draft_device, cudaEventDisableTiming);
             ev_draft_out.create(model.draft_device, cudaEventDisableTiming);
             const size_t stage_floats = static_cast<size_t>(std::max(kMaxChunk, kMaxSoloVerify)) * static_cast<size_t>(H);
+            const size_t short_floats = static_cast<size_t>(kShortRows) * static_cast<size_t>(H);
             for (int d = 0; d < model.num_gpus; ++d) {
+                if (pipe) ev_chunk[d].create(d, cudaEventDisableTiming);
                 if (d == model.num_gpus - 1 && (!model.df_cfg.enabled || model.draft_device == d)) continue;  // sends nothing
-                for (auto& sl : stage_ring[d]) {
+                for (int i = 0; i < kStageRing + (pipe ? kStageShort : 0); ++i) {
+                    StageSlot& sl = stage_ring[d][i];
                     sl.ev_out.create(d, cudaEventDisableTiming);
                     for (int t = 0; t < model.num_gpus; ++t) {
                         if (t != d) sl.ev_in[t].create(t, cudaEventDisableTiming);
                     }
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
-                    sl.buf.alloc(stage_floats);
+                    sl.buf.alloc(i < kStageRing ? stage_floats : short_floats);
                 }
             }
             for (auto& ev : ev_progress) ev.create(model.num_gpus - 1, cudaEventDisableTiming | cudaEventBlockingSync);
             for (auto& c : ctxs) {
                 for (auto& ev : c->ev_ring) ev.create(model.num_gpus - 1, cudaEventDisableTiming | cudaEventBlockingSync);
             }
-            for (int i = 0; i < kEmbRing; ++i) {
+            for (int i = 0; i < kEmbRing + (pipe ? kEmbShort : 0); ++i) {
                 ev_pp_emb[i].create(0, cudaEventDisableTiming);
-                h_pp_emb[i].alloc(stage_floats);
+                h_pp_emb[i].alloc(i < kEmbRing ? stage_floats : short_floats);
             }
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         }
@@ -2895,6 +3016,12 @@ struct GlimmerEngine::Impl {
             w.d_pos  = w.alloc<int>(1);
             w.res    = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
             w.x_norm = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+            if (pipe) {
+                chunk_rows[d] = {w.res, w.x_norm};
+                const size_t n = static_cast<size_t>(kShortRows) * static_cast<size_t>(H);
+                short_rows[d].res = w.alloc<float>(n);
+                short_rows[d].x_norm = w.alloc<float>(n);
+            }
 
             // Lifetime-aliased activation arenas (Arena A: Q/K/V/gate/attn_out & FFN gate/act; Arena B: branch & FFN up)
             const size_t q_dim = static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
@@ -3475,6 +3602,7 @@ struct GlimmerEngine::Impl {
         prewarm_solo_graphs_ada();
         if (pipe) {
             sync_all_devices();
+            if (const char* e = std::getenv("GLIMMER_PIPE_SHORT_FIRST")) short_first = std::atoi(e) != 0;
             for (int d = 0; d < model.num_gpus; ++d) workers[d].start(d);
         }
         volta_table_guard.active = false;
@@ -3549,10 +3677,11 @@ struct GlimmerEngine::Impl {
             }
         }
         for (auto& ev : ev_progress) ev.reset();
-        for (int i = 0; i < kEmbRing; ++i) {
+        for (auto& ev : ev_chunk) ev.reset();
+        for (int i = 0; i < kEmbRing + kEmbShort; ++i) {
             ev_pp_emb[i].reset();
             h_pp_emb[i].reset();
-            pp_emb_busy[i] = false;
+            if (i < kEmbRing) pp_emb_busy[i] = false;
         }
         if (emb_table_registered && !model.tok_embd.data.empty()) {
             cudaHostUnregister(const_cast<uint8_t*>(model.tok_embd.data.data()));
@@ -6530,7 +6659,7 @@ struct GlimmerEngine::Impl {
                     float* dst = ps->taps_dst + static_cast<size_t>(tap_idx) * static_cast<size_t>(H);
                     post_tail([this, sl, dst, H, T] {
                         stage_recv(*sl, model.draft_device, dst, 5ULL * static_cast<size_t>(H), T);
-                    });
+                    }, is_short(T), sl->ev_out.ev);
                 } else if (tap_pinned) {
                     // Async pinned-host bounce using cross-device stream events (zero host CPU sync stalls!).
                     stage_hop(d, w.res, model.draft_device,
@@ -6558,6 +6687,11 @@ struct GlimmerEngine::Impl {
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                 }
                 ++tap_idx;
+            }
+            if (ps && T > kShortRows) {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_chunk[d].ev, w.stream));
+                chunk_queued[d] = true;
+                if (l + 1 < l_end) pipe_yield(d, *ps);
             }
         }
 
