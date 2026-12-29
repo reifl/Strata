@@ -25,6 +25,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace strata::glimmer::vision_cuda {
@@ -282,27 +283,16 @@ void free_scratch_locked() {
     free_attn_scratch_locked();
 }
 
-} // namespace
-
-bool has_cached_weight(const void* cache_key) {
-    if (!cache_key) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    return g_wcache.find(cache_key) != g_wcache.end();
-}
-
-bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
-                 int n_in, int n_out, const float* x_host, float* y_host,
-                 int T, bool x_staged) {
-    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
-    std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)cudaSetDevice(0);
-
+// The matrix on the card: kept there while memory allows, else sent into the one reused buffer. nullptr on failure.
+template <class HostRows>
+const uint16_t* card_weight_locked(const void* key, int n_in, int n_out, HostRows&& host_rows) {
     const uint16_t* d_w = nullptr;
-    auto wit = g_wcache.find(cache_key);
+    auto wit = g_wcache.find(key);
     if (wit != g_wcache.end()) {
         d_w = wit->second;
     } else {
-        if (!w_bf16_host) return false;
+        const uint16_t* w_bf16_host = host_rows();
+        if (!w_bf16_host) return nullptr;
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
         const size_t free_b = query_free_vram();
@@ -310,7 +300,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             uint16_t* d = nullptr;
             if (cudaMalloc(&d, wbytes) == cudaSuccess) {
                 if (cudaMemcpy(d, w_bf16_host, wbytes, cudaMemcpyHostToDevice) == cudaSuccess) {
-                    wit = g_wcache.emplace(cache_key, d).first;
+                    wit = g_wcache.emplace(key, d).first;
                     d_w = wit->second;
                 } else {
                     (void)cudaFree(d);
@@ -326,16 +316,36 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
                 free_attn_scratch_locked();
                 if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
-                    return false;
+                    return nullptr;
                 }
             }
             if (cudaMemcpy(g_w_stream, w_bf16_host, wbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 (void)cudaGetLastError();
-                return false;
+                return nullptr;
             }
             d_w = g_w_stream;
         }
     }
+    return d_w;
+}
+
+} // namespace
+
+bool has_cached_weight(const void* cache_key) {
+    if (!cache_key) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    return g_wcache.find(cache_key) != g_wcache.end();
+}
+
+bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+                 int n_in, int n_out, const float* x_host, float* y_host,
+                 int T, bool x_staged) {
+    if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
+    std::lock_guard<std::mutex> lock(g_vis_mu);
+    (void)cudaSetDevice(0);
+
+    const uint16_t* d_w = card_weight_locked(cache_key, n_in, n_out, [&] { return w_bf16_host; });
+    if (!d_w) return false;
 
     // Choose T_chunk so X + Y staging fits safely within available VRAM headroom.
     int t_chunk = T;
@@ -506,6 +516,78 @@ bool attention_heads(const float* q_host, const float* k_host,
     return true;
 }
 
+namespace {
+
+cublasHandle_t g_blas = nullptr;
+
+__global__ void bf16_to_f32(const uint16_t* w, float* out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = bf16_u16_to_f32(w[i]);
+}
+
+// y[t][o] = sum_k x[t][k] * w[o][k] in FP32, with `f32` for the expanded matrix; without it the kernel above.
+bool tower_multiply(const uint16_t* w, float* f32, const float* x, float* y, int K, int N, int T) {
+    if (!f32 || (!g_blas && cublasCreate(&g_blas) != CUBLAS_STATUS_SUCCESS)) {
+        bf16_gemm_tiled<<<dim3(static_cast<unsigned>((T + 63) / 64), static_cast<unsigned>((N + 63) / 64)), 256>>>(w, x, y, K, N, T);
+        return true;
+    }
+    const size_t n = static_cast<size_t>(K) * static_cast<size_t>(N);
+    const float one = 1.0f, zero = 0.0f;
+    bf16_to_f32<<<static_cast<unsigned>((n + 255) / 256), 256>>>(w, f32, n);
+    return cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, f32, K, x, K, &zero, y, N) == CUBLAS_STATUS_SUCCESS;
+}
+constexpr bool kTowerExpands = true;
+
+// One row of scores per block -> its probabilities.
+__global__ void __launch_bounds__(256) tower_softmax(float* scores, int n) {
+    float* row = scores + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n);
+    __shared__ float red[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    float v = -INFINITY;
+    for (int i = tid; i < n; i += 256) v = fmaxf(v, row[i]);
+    for (const bool sum : {false, true}) {
+        red[tid] = v;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) red[tid] = sum ? red[tid] + red[tid + s] : fmaxf(red[tid], red[tid + s]);
+            __syncthreads();
+        }
+        const float r = red[0];
+        __syncthreads();
+        v = 0.0f;
+        for (int i = tid; i < n; i += 256) {
+            row[i] = sum ? row[i] / r : expf(row[i] - r);
+            v += row[i];
+        }
+    }
+}
+
+// Every head of [P, H] rows, as many queries at a time as `room` floats hold scores for.
+bool tower_attention(const float* q, const float* k, const float* v, float* o, float* scores, size_t room,
+                     int P, int H, int D, int heads, float scale) {
+    const int step = static_cast<int>(std::min<size_t>(static_cast<size_t>(P), room / (static_cast<size_t>(heads) * static_cast<size_t>(P))));
+    if (step < std::min(P, 32) || !g_blas) {
+        attn_heads_kernel<<<dim3(static_cast<unsigned>((P + 31) / 32), static_cast<unsigned>(heads)), 256>>>(q, k, v, o, P, H, D, scale);
+        return true;
+    }
+    const float one = 1.0f, zero = 0.0f;
+    for (int t = 0; t < P; t += step) {
+        const int T = std::min(step, P - t);
+        const size_t at = static_cast<size_t>(t) * static_cast<size_t>(H);
+        const long long each = static_cast<long long>(P) * T;
+        if (cublasSgemmStridedBatched(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, P, T, D, &scale, k, H, D, q + at, H, D,
+                                      &zero, scores, P, each, heads) != CUBLAS_STATUS_SUCCESS) return false;
+        tower_softmax<<<static_cast<unsigned>(heads * T), 256>>>(scores, P);
+        if (cublasSgemmStridedBatched(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, D, T, P, &one, v, H, D, scores, P, each,
+                                      &zero, o + at, H, D, heads) != CUBLAS_STATUS_SUCCESS) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+#include "glimmer_vision_tower.cuh"
+
 void end_image_encode() {
     std::lock_guard<std::mutex> lock(g_vis_mu);
     if (g_used_streaming) {
@@ -523,6 +605,7 @@ void clear_cache() {
         if (kv.second) (void)cudaFree(kv.second);
     }
     g_wcache.clear();
+    if (g_blas) { (void)cublasDestroy(g_blas); g_blas = nullptr; }
     free_scratch_locked();
     g_used_streaming = false;
 }
@@ -935,6 +1018,7 @@ __global__ void k_rms_norm_no_weight_f32(float* __restrict__ x, int H, float eps
 __global__ void k_bias_rope2d_transpose_fp16(const uint16_t* __restrict__ in,
                                              const float* __restrict__ bias,
                                              uint16_t* __restrict__ out,
+                                             const int* __restrict__ win_to_raster,
                                              int T, int grid_w, int n_head, int head_dim) {
     const int half_d = head_dim >> 1;
     const int qtr_d = half_d >> 1;
@@ -950,8 +1034,9 @@ __global__ void k_bias_rope2d_transpose_fp16(const uint16_t* __restrict__ in,
     const int hd = static_cast<int>(th % static_cast<size_t>(n_head));
     const int t = static_cast<int>(th / static_cast<size_t>(n_head));
 
-    const float pos_w = static_cast<float>((t % grid_w) + 1);
-    const float pos_h = static_cast<float>((t / grid_w) + 1);
+    const int r = win_to_raster ? win_to_raster[t] : t;   // the patch's place in the picture
+    const float pos_w = static_cast<float>((r % grid_w) + 1);
+    const float pos_h = static_cast<float>((r / grid_w) + 1);
     const float freq = powf(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
 
     const size_t src_base = static_cast<size_t>(t) * static_cast<size_t>(H) +
@@ -1100,6 +1185,7 @@ __global__ void k_gelu_fp16(uint16_t* __restrict__ buf, size_t total) {
 __global__ void k_pixel_shuffle_f32_to_fp16(const float* __restrict__ x,
                                             uint16_t* __restrict__ out_fp16,
                                             float* __restrict__ out_f32,
+                                            const int* __restrict__ raster_to_win,
                                             int grid_w, int grid_h, int H, int M) {
     const int nx = grid_w / M;
     const int ny = grid_h / M;
@@ -1119,8 +1205,8 @@ __global__ void k_pixel_shuffle_f32_to_fp16(const float* __restrict__ x,
     const int s = dst_col % mm;
     const int dy = s / M;
     const int dx = s % M;
-    const size_t src = (static_cast<size_t>(my * M + dy) * static_cast<size_t>(grid_w) +
-                        static_cast<size_t>(mx * M + dx)) * static_cast<size_t>(H) +
+    const int raster = (my * M + dy) * grid_w + (mx * M + dx);
+    const size_t src = static_cast<size_t>(raster_to_win ? raster_to_win[raster] : raster) * static_cast<size_t>(H) +
                        static_cast<size_t>(c);
     const float val = x[src];
     out_fp16[idx] = dev_f32_to_fp16_rn(val);
@@ -1560,6 +1646,49 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     const size_t ti_elems = static_cast<size_t>(T) * static_cast<size_t>(I);
     const int q_chunk = std::min(T, 256);
 
+    // #11287: 32x32 patch windows on every layer except every 4th and the last (same layout as the default path): the
+    // patches of a window are neighbours in memory, and go back to picture order in the merge.
+    constexpr int kWin = 32;
+    const bool use_windows = (grid_w > kWin || grid_h > kWin);
+    std::vector<int> win_to_raster, raster_to_win;
+    std::vector<std::pair<int, int>> windows;   // first row, rows
+    std::vector<float> x_win;
+    if (use_windows) {
+        win_to_raster.reserve(static_cast<size_t>(T));
+        raster_to_win.resize(static_cast<size_t>(T));
+        for (int wy = 0; wy < grid_h; wy += kWin) {
+            for (int wx = 0; wx < grid_w; wx += kWin) {
+                const int first = static_cast<int>(win_to_raster.size());
+                for (int y = wy; y < std::min(grid_h, wy + kWin); ++y) {
+                    for (int x = wx; x < std::min(grid_w, wx + kWin); ++x) {
+                        raster_to_win[static_cast<size_t>(y * grid_w + x)] = static_cast<int>(win_to_raster.size());
+                        win_to_raster.push_back(y * grid_w + x);
+                    }
+                }
+                windows.push_back({first, static_cast<int>(win_to_raster.size()) - first});
+            }
+        }
+        x_win.resize(th_elems);
+        for (int t = 0; t < T; ++t) {
+            std::memcpy(x_win.data() + static_cast<size_t>(t) * H,
+                        patch_plus_pos_f32 + static_cast<size_t>(win_to_raster[static_cast<size_t>(t)]) * H,
+                        static_cast<size_t>(H) * sizeof(float));
+        }
+    }
+    const std::vector<std::pair<int, int>> whole{{0, T}};
+    const auto trace_rows = [&](std::vector<float>& dst, const float* src, const char* label) {
+        if (!download_f32(dst, src, th_elems, compute_s, label, err)) return false;
+        if (use_windows) {
+            const std::vector<float> w = dst;
+            for (int t = 0; t < T; ++t) {
+                std::memcpy(dst.data() + static_cast<size_t>(win_to_raster[static_cast<size_t>(t)]) * H,
+                            w.data() + static_cast<size_t>(t) * H, static_cast<size_t>(H) * sizeof(float));
+            }
+        }
+        return true;
+    };
+    DeviceBuf<int> d_w2r, d_r2w;
+
     DeviceBuf<float> d_x, d_s_chunk;
     DeviceBuf<uint16_t> d_norm, d_q, d_k, d_v, d_q_bh, d_k_bh, d_v_bh;
     DeviceBuf<uint16_t> d_attn_bh, d_attn_th, d_branch, d_ffn, d_p_chunk;
@@ -1582,7 +1711,17 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         }
     } sync_guard{compute_s, copy_stream.s};
 
-    if (!upload_f32_async(d_x, patch_plus_pos_f32, th_elems, compute_s, "d_x", err) ||
+    if (use_windows) {
+        if (!d_w2r.alloc(static_cast<size_t>(T), "d_w2r", err) || !d_r2w.alloc(static_cast<size_t>(T), "d_r2w", err)) return false;
+        cudaError_t e = cudaMemcpyAsync(d_w2r.ptr, win_to_raster.data(), static_cast<size_t>(T) * sizeof(int),
+                                        cudaMemcpyHostToDevice, compute_s);
+        if (e == cudaSuccess) {
+            e = cudaMemcpyAsync(d_r2w.ptr, raster_to_win.data(), static_cast<size_t>(T) * sizeof(int),
+                                cudaMemcpyHostToDevice, compute_s);
+        }
+        if (e != cudaSuccess) { err = cuda_err_str("window tables H2D", e); return false; }
+    }
+    if (!upload_f32_async(d_x, use_windows ? x_win.data() : patch_plus_pos_f32, th_elems, compute_s, "d_x", err) ||
         !d_norm.alloc(th_elems, "d_norm", err) ||
         !d_q.alloc(th_elems, "d_q", err) ||
         !d_k.alloc(th_elems, "d_k", err) ||
@@ -1690,51 +1829,56 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         }
 
         k_bias_rope2d_transpose_fp16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
-            d_q.ptr, d_q_b, d_q_bh.ptr, T, grid_w, n_head, head_dim);
+            d_q.ptr, d_q_b, d_q_bh.ptr, d_w2r.ptr, T, grid_w, n_head, head_dim);
         k_bias_rope2d_transpose_fp16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
-            d_k.ptr, d_k_b, d_k_bh.ptr, T, grid_w, n_head, head_dim);
+            d_k.ptr, d_k_b, d_k_bh.ptr, d_w2r.ptr, T, grid_w, n_head, head_dim);
         k_bias_transpose_fp16<<<grid_for(th_elems), 256, 0, compute_s>>>(
             d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
 
         const long long stride_qkv = static_cast<long long>(T) * static_cast<long long>(head_dim);
-        for (int qb = 0; qb < T; qb += q_chunk) {
-            const int qt = std::min(q_chunk, T - qb);
-            const long long stride_s = static_cast<long long>(T) * static_cast<long long>(qt);
-            cublasStatus_t st = cublasGemmStridedBatchedEx(
-                blas_h,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                T, qt, head_dim,
-                &attn_scale,
-                d_k_bh.ptr, CUDA_R_16F, head_dim, stride_qkv,
-                d_q_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
-                CUDA_R_16F, head_dim, stride_qkv,
-                &zero,
-                d_s_chunk.ptr, CUDA_R_32F, T, stride_s,
-                n_head,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT);
-            if (st != CUBLAS_STATUS_SUCCESS) {
-                err = cublas_err_str("attn_qk", st);
-                return false;
-            }
-            k_softmax_f32_to_fp16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
-                d_s_chunk.ptr, d_p_chunk.ptr, T);
-            st = cublasGemmStridedBatchedEx(
-                blas_h,
-                CUBLAS_OP_N, CUBLAS_OP_N,
-                head_dim, qt, T,
-                &one,
-                d_v_bh.ptr, CUDA_R_16F, head_dim, stride_qkv,
-                d_p_chunk.ptr, CUDA_R_16F, T, stride_s,
-                &zero,
-                d_attn_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
-                CUDA_R_16F, head_dim, stride_qkv,
-                n_head,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT);
-            if (st != CUBLAS_STATUS_SUCCESS) {
-                err = cublas_err_str("attn_pv", st);
-                return false;
+        const bool is_global = !use_windows || ((l + 1) % 4) == 0 || l == L - 1;
+        for (const auto& win : is_global ? whole : windows) {
+            const int wn = win.second;
+            const size_t w0 = static_cast<size_t>(win.first) * static_cast<size_t>(head_dim);
+            for (int qb = 0; qb < wn; qb += q_chunk) {
+                const int qt = std::min(q_chunk, wn - qb);
+                const long long stride_s = static_cast<long long>(wn) * static_cast<long long>(qt);
+                cublasStatus_t st = cublasGemmStridedBatchedEx(
+                    blas_h,
+                    CUBLAS_OP_T, CUBLAS_OP_N,
+                    wn, qt, head_dim,
+                    &attn_scale,
+                    d_k_bh.ptr + w0, CUDA_R_16F, head_dim, stride_qkv,
+                    d_q_bh.ptr + w0 + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
+                    CUDA_R_16F, head_dim, stride_qkv,
+                    &zero,
+                    d_s_chunk.ptr, CUDA_R_32F, wn, stride_s,
+                    n_head,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    err = cublas_err_str("attn_qk", st);
+                    return false;
+                }
+                k_softmax_f32_to_fp16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
+                    d_s_chunk.ptr, d_p_chunk.ptr, wn);
+                st = cublasGemmStridedBatchedEx(
+                    blas_h,
+                    CUBLAS_OP_N, CUBLAS_OP_N,
+                    head_dim, qt, wn,
+                    &one,
+                    d_v_bh.ptr + w0, CUDA_R_16F, head_dim, stride_qkv,
+                    d_p_chunk.ptr, CUDA_R_16F, wn, stride_s,
+                    &zero,
+                    d_attn_bh.ptr + w0 + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
+                    CUDA_R_16F, head_dim, stride_qkv,
+                    n_head,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    err = cublas_err_str("attn_pv", st);
+                    return false;
+                }
             }
         }
 
@@ -1769,10 +1913,10 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
         }
 
         if (capture_trace) {
-            if (l == 0 && !download_f32(out.layer0_out, d_x.ptr, th_elems, compute_s, "trace_layer0", err)) {
+            if (l == 0 && !trace_rows(out.layer0_out, d_x.ptr, "trace_layer0")) {
                 return false;
             }
-            if (l == mid_layer && !download_f32(out.mid_out, d_x.ptr, th_elems, compute_s, "trace_mid", err)) {
+            if (l == mid_layer && !trace_rows(out.mid_out, d_x.ptr, "trace_mid")) {
                 return false;
             }
         }
@@ -1781,7 +1925,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     // Post-LN in place on d_x
     k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
         d_x.ptr, post_w_ptr, post_b_ptr, nullptr, d_x.ptr, H, model.eps);
-    if (capture_trace && !download_f32(out.final_out, d_x.ptr, th_elems, compute_s, "trace_final", err)) {
+    if (capture_trace && !trace_rows(out.final_out, d_x.ptr, "trace_final")) {
         return false;
     }
 
@@ -1790,7 +1934,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
     if (!d_merged_fp16.alloc(merged_elems, "d_merged_fp16", err)) return false;
     if (capture_trace && !d_merged_f32.alloc(merged_elems, "d_merged_f32", err)) return false;
     k_pixel_shuffle_f32_to_fp16<<<grid_for(merged_elems), 256, 0, compute_s>>>(
-        d_x.ptr, d_merged_fp16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid_w, grid_h, H, M);
+        d_x.ptr, d_merged_fp16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, d_r2w.ptr, grid_w, grid_h, H, M);
     if (capture_trace && !download_f32(out.merged_out, d_merged_f32.ptr, merged_elems, compute_s, "trace_merged", err)) {
         return false;
     }
