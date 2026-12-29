@@ -1984,8 +1984,9 @@ struct GlimmerEngine::Impl {
             if (!snapshot_rank(1, e.tp1_global_k, e.tp1_global_v, e.tp1_swa_k, e.tp1_swa_v)) return;
         }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        e.windows[0] = cx().swa_ckpt[0];
-        e.windows[1] = cx().swa_ckpt[1];
+        for (int i = 0; i < 2; ++i) {   // (a window whose rows the ring still has would only take RAM)
+            if (cx().swa_ckpt[i].oldest_pos < swa_old) e.windows[i] = cx().swa_ckpt[i];
+        }
         std::lock_guard<std::mutex> lk(slot_cache_mu);
         if (slot_cache.park(std::move(e))) {
             std::fprintf(stderr, "[glimmer] slot_cache parked %d tokens in %.0f ms (%.1f MiB used / %.1f MiB budget, entries=%zu)\n",

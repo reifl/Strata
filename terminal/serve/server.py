@@ -2994,6 +2994,9 @@ class StrataEngine:
         # INFO image_slots=1: the engine takes a request with pictures into a slot like any other (BGEN ... image=<path>)
         slot_images = has_muse_images and bool((self.info or {}).get("image_slots"))
         has_muse_images = has_muse_images and not slot_images
+        # INFO pipe_slots=1: a slot reads and drafts as fast as the solo path, and the solo path would keep the control lines
+        # until its prompt is read (this engine has no BYIELD): a long prompt that came first would hold up every other chat.
+        pipe_slots = bool(getattr(self, "muse_engine", False) and (self.info or {}).get("pipe_slots")) and not embeddings
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -3084,9 +3087,8 @@ class StrataEngine:
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
-                    solo = alone and left > 1 and not slot_images and not (not embeddings and self._turn_in_slot(prompt))
-                if solo and not has_muse_images and getattr(self, "muse_engine", False) and self.batch > 1 \
-                        and not (self.info or {}).get("pipe_slots"):   # (there the solo path is a slot like any other: nothing to wait for)
+                    solo = alone and left > 1 and not pipe_slots and not slot_images and not (not embeddings and self._turn_in_slot(prompt))
+                if solo and not has_muse_images and getattr(self, "muse_engine", False) and self.batch > 1:
                     # PR #11650: Muse burst grace — concurrent arrivals encode prompts a few ms apart.
                     if self._get_encode_pending() <= 0:
                         time.sleep(0.05)
@@ -3410,7 +3412,7 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and not slot_images and self._may_go_solo(int(max_new) - len(out), solo_again,
+                        if not going_solo and not stop_sent and not pipe_slots and not slot_images and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
                             self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
                             going_solo = True

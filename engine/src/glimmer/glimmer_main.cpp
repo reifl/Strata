@@ -595,11 +595,6 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 sl.cancel = false;
                 sl.running = true;
-                if (!pictures) {
-                    emit_done8(0, r.ids.size(), 0.0, 0.0, "continue", 0, 0, 0);
-                    std::printf("BADM %d 1\n", bg.slot);
-                    std::fflush(stdout);
-                }
                 sl.th = std::thread([&engine, &sl, &cfg, ctx = ctx, capacity, slot = bg.slot, req = bg.req]() mutable {
                     std::vector<int32_t> ids = req.ids;
                     int pos0 = -1;
@@ -644,6 +639,21 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     }
 #endif
                     engine.bind_context(ctx);
+                    if (req.images.empty()) {
+                        // Looked up here already (generate() finds the same again), so that the admission can say how much was kept.
+                        int kept = 0;
+                        try {
+                            if (req.cache_prompt) kept = engine.match_cached_prefix(ids, true, nullptr);
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "FAIL slot %d: %s\n", slot, e.what());
+                            std::fflush(stderr);
+                            std::_Exit(1);
+                        }
+                        if (kept > 0) std::printf("RESUME %d\n", kept);
+                        emit_done8(0, ids.size(), 0.0, 0.0, "continue", 0, 0, kept);
+                        std::printf("BADM %d 1\n", slot);
+                        std::fflush(stdout);
+                    }
                     RunStats st;
                     int n = 0;
                     bool eos = false;
