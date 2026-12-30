@@ -609,6 +609,38 @@ def cautious_env_for_arch(archs: list[str] | tuple[str, ...] | None, stage: int 
     return out
 
 
+def note_slot_progress(live: dict, line: str) -> None:
+    """`BPP <slot> <tokens read> <of> <ms> <kept>`: a slot's prompt progress, pictures and the kept start counted."""
+    try:
+        done, total, ms, kept = (float(x) for x in line.split()[2:6])
+    except ValueError:
+        return
+    live.update(prompt_read=int(done), prompt_total=int(total), reused=int(kept),
+                prefill_tok_s=round((done - kept) * 1000 / ms, 1) if ms > 0 and done > kept else None)
+
+
+def slots_total(slots: list[dict]) -> dict:
+    """/metrics live.total: the busy slots of an engine that reads and writes in all of them at once, added up."""
+    write = [s for s in slots if s["state"] == "decoding"]
+    read = [s for s in slots if s["state"] == "reading"]
+    add = lambda rows, key: sum(s.get(key) or 0 for s in rows)
+    return {"writing": len(write), "reading": len(read), "generated": add(write, "generated"),
+            "prompt_tokens": add(write + read, "prompt_tokens"), "reused": add(write + read, "reused"),
+            "reading_done": add(read, "prompt_read"), "reading_of": add(read, "prompt_tokens"),
+            "prefill_tok_s": round(add(read, "prefill_tok_s"), 1) if any(s.get("prefill_tok_s") for s in read) else None}
+
+
+def needs_drafter(args) -> bool:
+    """True for strata-glimmer with several slots over several cards (`--gpus N --parallel N`): it only starts with `--draft`."""
+    raw = [str(a) for a in (args or ())]
+
+    def number(flag: str) -> int:
+        at = raw.index(flag) + 1 if flag in raw else len(raw)
+        return int(raw[at]) if at < len(raw) and raw[at].isdigit() else 1
+
+    return "--draft" in raw and number("--gpus") > 1 and number("--parallel") > 1
+
+
 def strip_draft_args(args: list[str]) -> list[str]:
     """A15: remove drafting flags (`--mtp`, `--draft`, `--dflash2`, `--spec`, `--suffix-draft`, `--lookup-max-t`) for safe restart."""
     out: list[str] = []
@@ -1689,7 +1721,7 @@ class StrataEngine:
                 continue
             if dsv41_multi and self._route_dsv41_multi(line, slot_q, slot_busy, dsv41_rids):
                 continue
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+            if line.startswith(("BT ", "BPP ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
                     if 0 <= b < len(slot_q) and not slot_busy[b]:
@@ -3416,6 +3448,12 @@ class StrataEngine:
                                                                                   embeddings):
                             self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
                             going_solo = True
+                    elif line.startswith("BPP "):            # how far the slot's prompt is (also a sign of life, as the timeout above)
+                        note_slot_progress(live, line)
+                        if cancel.is_set() and not stop_sent:
+                            self._send_for(born, f"BSTOP {slot}")
+                            stop_sent = True
+                        yield None
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
@@ -3681,7 +3719,8 @@ class StrataEngine:
                 view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
                 continue
             ft = r.get("first_token")
-            view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
+            view.append({"slot": b, "state": r["state"], "prompt_tokens": r.get("prompt_total") or r["prompt_tokens"],
+                         "reused": r.get("reused"), "prefill_tok_s": r.get("prefill_tok_s") if r["state"] == "reading" else None,
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
@@ -7087,6 +7126,8 @@ class Service:
         cautious_env = cautious_env_for_arch(archs, stage=stage)
         drop_drafts = (not cautious_env) or (deaths_24h >= 3)
         parts = list(spawn)
+        if drop_drafts and needs_drafter(parts[1]):
+            drop_drafts = False   # this engine refuses to start without it: every restart would fail
         if drop_drafts and isinstance(parts[1], list):
             parts[1] = strip_draft_args(parts[1])
         if cautious_env:
@@ -7743,8 +7784,14 @@ class Service:
         return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
                    if s.get("busy") and s.get("first_token"))
 
+    def _reads_in_slots(self) -> bool:
+        """Every request of this engine runs in a slot from its first prompt token on (READY pipe_slots=1)."""
+        return bool(getattr(self.engine, "batch", 0) and (getattr(self.engine, "info", None) or {}).get("pipe_slots"))
+
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
+        if self._reads_in_slots():
+            return slots_total(self.engine.slots_view())["prefill_tok_s"] or 0.0
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
@@ -7858,6 +7905,16 @@ class Service:
             in_slots = sum(1 for x in slots if x["state"] != "idle")
             if PAR_COUNTERS:
                 live["par_counters"] = dict(self.par_counters)
+            if self._reads_in_slots():
+                total = live["total"] = slots_total(slots)
+                if total["writing"]:                    # one that still reads does not hide the others' answers
+                    live.update(state="generating", tok_s=round(self._tok_s(), 1), tok_s_mean=round(self._tok_s_mean(), 1),
+                                tok_s_window_s=RATE_WINDOW_S)
+                elif total["reading"]:
+                    live.update(state="reading", prompt_read=total["reading_done"], prompt_total=total["reading_of"])
+                if total["writing"] and live["phase"] == "reading the prompt":
+                    live["phase"] = "generating"
+                live.update(prefill_tok_s_mean=total["prefill_tok_s"], reused=total["reused"])
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))

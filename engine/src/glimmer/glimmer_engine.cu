@@ -1606,6 +1606,7 @@ struct GlimmerEngine::Impl {
         bool kv_corrupted = false;
         int kv_valid_end = 0;
         int64_t target_swa_oldest = 0;
+        bool parked_as_is = false;          // the slot cache has this conversation and nothing was written since
         int64_t draft_kv_oldest = 0;
         int64_t draft_kv_valid_from = 0;
         int df_min = 0;
@@ -1757,6 +1758,11 @@ struct GlimmerEngine::Impl {
         return true;
     }
 
+    bool has_swa_checkpoint_for(int matched) const {
+        return swa_ckpt_allowed && !paged_batch_active && !tp_active && matched > 0 && target_swa_ring_cap > 0 &&
+               (cx().swa_ckpt[0].covers(matched, target_sw_win) || cx().swa_ckpt[1].covers(matched, target_sw_win));
+    }
+
     bool restore_swa_checkpoint_for(int matched) {
         if (!swa_ckpt_allowed || paged_batch_active || tp_active || matched <= 0) return false;
         const ParkedSwaWindow ck = cx().swa_ckpt[1].covers(matched, target_sw_win) ? cx().swa_ckpt[1] : cx().swa_ckpt[0];
@@ -1780,9 +1786,21 @@ struct GlimmerEngine::Impl {
         int cached = match_target_prefix_ids(c.cached_prompt, ids, !c.kv_corrupted, clamp_fn,
                                              target_sw_win, active_target_swa_ring_cap(), c.target_swa_oldest);
         if (paged_batch_active) return cached;
+        constexpr int kMinPark = 1024;   // a shorter one is read again faster than it is worth keeping
         if (cached == 0 && !c.kv_corrupted) {
             const int raw = match_target_prefix_raw(c.cached_prompt, ids, true, clamp_fn);
-            if (raw > 0 && restore_swa_checkpoint_for(raw)) cached = raw;
+            if (raw > 0 && has_swa_checkpoint_for(raw)) {
+                // The window takes the place of the live conversation's last rows: that one is parked before, and afterwards
+                // the context holds `raw` tokens only.
+                const int held = std::min(c.kv_valid_end, static_cast<int>(c.cached_prompt.size()));
+                if (slot_cache.enabled() && held >= kMinPark && 2 * raw < held) park_live_solo_slot();
+                if (restore_swa_checkpoint_for(raw)) {
+                    c.parked_as_is = false;
+                    cached = raw;
+                    c.cached_prompt.resize(static_cast<size_t>(raw));
+                    c.kv_valid_end = raw;
+                }
+            }
         }
         if (!slot_cache.enabled()) return cached;
         std::shared_ptr<const ParkedSlotEntry> parked;
@@ -1791,7 +1809,6 @@ struct GlimmerEngine::Impl {
             std::lock_guard<std::mutex> lk(slot_cache_mu);
             parked = slot_cache.find_best_shared(ids, make_slot_cache_key(), target_sw_win, &parked_len, clamp_fn);
         }
-        constexpr int kMinPark = 1024;   // a shorter one is read again faster than it is worth keeping
         const int live = c.kv_corrupted ? 0 : std::min(c.kv_valid_end, static_cast<int>(c.cached_prompt.size()));
         const bool take = parked && parked_len > cached;
         // (a common system prompt alone does not make it the same conversation)
@@ -1860,7 +1877,7 @@ struct GlimmerEngine::Impl {
     }
 
     void park_live_solo_slot() {
-        if (!slot_cache.enabled() || paged_batch_active || cx().kv_corrupted) return;
+        if (!slot_cache.enabled() || paged_batch_active || cx().kv_corrupted || cx().parked_as_is) return;
         const int kv_len = std::min(cx().kv_valid_end, static_cast<int>(cx().cached_prompt.size()));
         if (kv_len <= 0) return;
 
@@ -1875,6 +1892,10 @@ struct GlimmerEngine::Impl {
         const int ring_cap = target_swa_ring_cap;
         const int swa_old = std::min<int>(kv_len, static_cast<int>(std::max<int64_t>(0, cx().target_swa_oldest)));
         const int swa_rows = std::max(0, kv_len - swa_old);
+        if (ring_cap > 0 && ring_cap < max_ctx && swa_rows > ring_cap) {   // (never copy past the ring; the chat is read anew)
+            std::fprintf(stderr, "[glimmer] slot_cache: %d tokens not parked, the ring holds %d rows, not %d\n", kv_len, ring_cap, swa_rows);
+            return;
+        }
         const size_t g_rb = kv_row_bytes_for_mode(global_kv_mode, n_kv_l, cfg.head_dim);
         const size_t s_rb = kv_row_bytes_for_mode(swa_kv_mode, n_kv_l, cfg.head_dim);
         const int n_swa = cfg.n_layers - n_global_layers;
@@ -1989,6 +2010,7 @@ struct GlimmerEngine::Impl {
         }
         std::lock_guard<std::mutex> lk(slot_cache_mu);
         if (slot_cache.park(std::move(e))) {
+            cx().parked_as_is = true;   // (the same request may look for its prefix twice: before its admission and in generate)
             std::fprintf(stderr, "[glimmer] slot_cache parked %d tokens in %.0f ms (%.1f MiB used / %.1f MiB budget, entries=%zu)\n",
                          kv_len, (now_sec() - t0) * 1000.0,
                          static_cast<double>(slot_cache.used_bytes()) / (1024.0 * 1024.0),
@@ -2012,6 +2034,7 @@ struct GlimmerEngine::Impl {
         const int restore_swa_rows = from_ring ? matched - earliest : 0;
         const int src_swa_off = from_ring ? earliest - e.swa_oldest : 0;
         // Until all rows are there, the context holds neither the old conversation nor the new one.
+        cx().parked_as_is = false;
         cx().cached_prompt.clear();
         cx().kv_valid_end = 0;
         cx().kv_corrupted = true;
@@ -2772,6 +2795,7 @@ struct GlimmerEngine::Impl {
     }
 
     void note_target_kv_write(int pos0, int T) {
+        cx().parked_as_is = false;
         const int cap = active_target_swa_ring_cap();
         if (cap > 0 && T > 0) {
             const int64_t evicted = static_cast<int64_t>(pos0) + T - cap;

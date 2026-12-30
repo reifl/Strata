@@ -102,6 +102,19 @@ class TestA15FaultClassificationAndFallback(unittest.TestCase):
             self.assertTrue(server.is_gpu_fatal_error(phrase), phrase)
         self.assertFalse(server.is_gpu_fatal_error("ERR invalid prompt token count"))
 
+    def test_drafter_stays_when_the_engine_needs_it(self) -> None:
+        cards = ["--model", "m.gguf", "--draft", "d.gguf", "--gpus", "4", "--parallel", "7"]
+        self.assertTrue(server.needs_drafter(cards))
+        self.assertFalse(server.needs_drafter(cards[:4] + ["--gpus", "1", "--parallel", "7"]))
+        self.assertFalse(server.needs_drafter(cards[:4] + ["--gpus", "2"]))
+        self.assertFalse(server.needs_drafter(["--mtp", "/rt", "--gpus", "4", "--parallel", "4"]))
+        svc = server.Service.__new__(server.Service)
+        svc.engine = type("E", (), {})()
+        svc.engine.spawn = ("exe", list(cards), None, None)
+        svc.engine.info = {}
+        self.assertFalse(svc._apply_cautious_fallback(3)["no_drafts"])
+        self.assertEqual(svc.engine.spawn[1], cards)
+
     def test_cautious_presets_and_draft_strip(self):
         self.assertEqual(server.cautious_env_for_arch(["gfx1201"], stage=1), {"STRATA_R9700_Q4_EXACT": "1"})
         self.assertEqual(server.cautious_env_for_arch(["gfx1201"], stage=2), {"STRATA_R9700_Q4": "0"})

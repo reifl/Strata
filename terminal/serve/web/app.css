@@ -254,6 +254,11 @@ h2.card-title .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); 
 .state-card { display: flex; flex-direction: column; gap: 8px; }
 #state-detail { text-align: end; }
 #state-badges { font-size: 13px; }
+.slot-rows { display: grid; gap: 4px; font-size: var(--st-fs-sm); font-variant-numeric: tabular-nums; }
+.slot-rows[hidden] { display: none; }
+.slot-row { display: grid; grid-template-columns: 4.5em 6em minmax(0, 1fr) minmax(0, 1fr) 7em; gap: var(--st-s-4); }
+.slot-row > :last-child { text-align: end; }
+@media (max-width: 640px) { .slot-row { grid-template-columns: 3.2em 4.4em minmax(0, 1.5fr) minmax(0, 1fr) 5.8em; gap: 8px; font-size: 12px; } }
 .state-card .st-progress { height: 5px; background: var(--st-line); border: none; }
 .state-card__row { display: flex; justify-content: space-between; gap: var(--st-s-4); font-size: var(--st-fs-sm);
                    font-weight: var(--st-fw-medium); font-variant-numeric: tabular-nums; }

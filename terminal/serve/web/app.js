@@ -859,8 +859,15 @@ function renderHwAverages() {
 // process is the one running now (after a restart the cache is gone). A request larger than the window scales the parts down and turns
 // the percent red; 85 % and above is amber. `on` is the Model-state key: reading and generating light their row, a queued request says so.
 function contextParts(live, eng, last, on) {
-  const ctx = eng.max_context || 0;
+  // several slots at work, each with a context of its own: what they hold together, of all slots' room
+  const sum = live.total && live.total.writing + live.total.reading > 1 ? live.total : null;
+  const ctx = (eng.max_context || 0) * (sum ? live.parallel || 1 : 1);
   let cached = 0, read = 0, answer = 0;
+  if (sum) {
+    cached = Math.min(sum.reused, sum.prompt_tokens);
+    read = Math.max(0, sum.prompt_tokens - Math.max(0, sum.reading_of - sum.reading_done) - cached);
+    answer = sum.generated;
+  } else
   if (live.state === "reading" || live.state === "generating") {
     const p = live.prompt_tokens || 0;
     cached = Math.min(live.reused || 0, p);
@@ -875,6 +882,32 @@ function contextParts(live, eng, last, on) {
   return {ctx, cached, read, answer, used, free: Math.max(0, ctx - used), scale, pct,
           tone: ctx > 0 && used > ctx ? "danger" : pct != null && pct >= 85 ? "warn" : "",
           now: on === "reading" ? "read" : on === "generating" ? "answer" : null, queued: on === "queued"};
+}
+// One line per busy slot of an engine that runs every request in a slot (live.total), so that the figures above can be the sum.
+function slotRows(live, ctx) {
+  if (!live.total) return null;
+  const busySlots = (live.slots || []).filter((s) => s.state !== "idle");
+  if (!busySlots.length) return null;
+  const rows = busySlots.map((s) => {
+    const reading = s.state === "reading", used = (s.prompt_tokens || 0) + (reading ? 0 : s.generated || 0);
+    const pct = reading && s.prompt_tokens && s.prompt_read != null ? Math.min(100, 100 * s.prompt_read / s.prompt_tokens) : null;
+    const speed = reading ? s.prefill_tok_s : s.tok_s;
+    return [`Slot ${s.slot}`, reading ? "Reading" : "Writing", `${kfmt(used)}${ctx ? ` (${fmt(100 * used / ctx)}%)` : ""} context`,
+            reading ? (pct == null ? "" : `${fmt(pct)}% read`) : `${fmt(s.generated)} tokens`,
+            speed == null ? "–" : `${fmt(speed, reading ? 0 : 1)} tok/s`];
+  });
+  const free = (live.slots || []).length - busySlots.length;
+  return {rows, note: `${free} of ${live.slots.length} slots free. A slot's speed is its average so far; the total above is the last ${fmt(live.tok_s_window_s || 2)} seconds.`};
+}
+function renderSlots(live, ctx) {
+  const box = $("slot-rows"), view = slotRows(live, ctx);
+  box.hidden = !view;
+  box.replaceChildren(...(view ? view.rows.map((cells) => {
+    const row = document.createElement("div");
+    row.className = "slot-row";
+    row.append(...cells.map((text) => Object.assign(document.createElement("span"), {textContent: text})));
+    return row;
+  }).concat(Object.assign(document.createElement("div"), {className: "muted", textContent: view.note})) : []));
 }
 function renderContext(live, eng, last, on) {
   const c = contextParts(live, eng, last, on), ARC = 235.6;
@@ -905,9 +938,11 @@ function monitorRates(live, totals, last) {
   const writing = live?.state === "generating" && live.phase !== "generating an image";
   const reading = live?.state === "reading";
   const speed = writing ? rate(live.tok_s) : avg ?? previous;
-  const prefill = writing || reading ? rate(live.prefill_tok_s_mean) : promptAverage ?? (last ? rate(prefillOf(last)) : null);
+  const slotsRead = live?.total?.reading > 0;
+  const prefill = live?.total ? (slotsRead ? rate(live.total.prefill_tok_s) : promptAverage)
+    : writing || reading ? rate(live.prefill_tok_s_mean) : promptAverage ?? (last ? rate(prefillOf(last)) : null);
   const speedLabel = writing ? "Decode now" : avg != null ? "Decode · run average" : previous != null ? "Decode last request" : "Decode";
-  const prefillLabel = reading ? "Prefill now" : writing ? "Prefill this request" : promptAverage != null ? "Prefill · run average" : prefill != null ? "Prefill last request" : "Prefill";
+  const prefillLabel = reading || slotsRead ? "Prefill now" : live?.total ? (promptAverage != null ? "Prefill · run average" : "Prefill") : writing ? "Prefill this request" : promptAverage != null ? "Prefill · run average" : prefill != null ? "Prefill last request" : "Prefill";
   return {speed, prefill, speedLabel, prefillLabel};
 }
 
@@ -931,6 +966,16 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     label = "Unloading";
     delete prog.dataset.tone;
     detail = "Freeing the GPU.";
+  } else if (live.total && live.total.writing + live.total.reading > 1) {
+    const t = live.total;
+    label = [t.writing && `${t.writing} writing`, t.reading && `${t.reading} reading`].filter(Boolean).join(" · ");
+    delete prog.dataset.tone;
+    if (!t.writing) {
+      prog.dataset.tone = "info";
+      pct = percent(t.reading_done, t.reading_of);
+    }
+    detail = t.writing ? `${fmt(t.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s together`
+      : `${fmt(t.reading_done)} / ${fmt(t.reading_of)} tokens`;
   } else if (live.state === "reading") {
     label = "Reading prompt";
     prog.dataset.tone = "info";
@@ -963,6 +1008,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-badges").hidden = !live.queued;
   $("state-badges").textContent = live.queued > 0 ? `${live.queued} queued` : "";
 
+  renderSlots(live, eng.max_context);
   const {speed, prefill, speedLabel, prefillLabel} = monitorRates(live, totals, last);
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s", speedLabel);
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s", prefillLabel);

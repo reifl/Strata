@@ -382,9 +382,10 @@ struct SlotPicturePrompt {
     }
 
     // Reads everything before the last text part into the bound context. False: cancelled.
-    bool read(GlimmerEngine& engine, const std::function<bool()>& cancel, std::vector<int32_t>& tail, int& tail_pos) {
+    bool read(GlimmerEngine& engine, const std::function<bool()>& cancel, std::vector<int32_t>& tail, int& tail_pos,
+              const std::function<void(int)>& on_read) {
         int pos = cached;
-        auto go_on = [&](int, int) { return !cancel(); };
+        auto go_on = [&](int done, int) { on_read(pos + done); return !cancel(); };
         const size_t end = mm.tail_is_text ? mm.spans.size() - 1 : mm.spans.size();
         for (size_t s = 0; s < end; ++s) {
             const MultimodalSpan& sp = mm.spans[s];
@@ -639,9 +640,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     }
 #endif
                     engine.bind_context(ctx);
+                    int kept = 0;
                     if (req.images.empty()) {
                         // Looked up here already (generate() finds the same again), so that the admission can say how much was kept.
-                        int kept = 0;
                         try {
                             if (req.cache_prompt) kept = engine.match_cached_prefix(ids, true, nullptr);
                         } catch (const std::exception& e) {
@@ -660,13 +661,24 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::string fail;
                     double pic_ms = 0.0;
+                    // BPP <slot> <tokens read> <of> <ms> <kept>: how far this slot's prompt is
+                    int total = static_cast<int>(ids.size()), kept_n = kept;
+#if !defined(STRATA_GLIMMER_SYCL)
+                    if (!req.images.empty()) { total = pics.mm.total_tokens; kept_n = pics.cached; }
+#endif
+                    const std::function<void(int)> on_read = [&, slot](int done) {
+                        std::printf("BPP %d %d %d %.1f %d\n", slot, done, total,
+                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), kept_n);
+                        std::fflush(stdout);
+                    };
+                    on_read(kept_n);
                     try {
                         bool go = true;
 #if !defined(STRATA_GLIMMER_SYCL)
                         if (!req.images.empty()) {
                             go = false;
                             try {
-                                go = pics.read(engine, stopped, ids, pos0);
+                                go = pics.read(engine, stopped, ids, pos0, on_read);
                             } catch (...) {
                                 engine.invalidate_cache();
                                 throw;
@@ -690,7 +702,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                 std::fflush(stdout);
                                 return !sl.cancel.load();
                             },
-                            pos0, [&](int, int, double) { return !sl.cancel.load(); }, pen_ids, whole);
+                            pos0, [&](int done, int, double) {
+                                on_read(std::max(0, pos0) + done);
+                                return !sl.cancel.load();
+                            }, pen_ids, whole);
                     } catch (const CudaError& e) {
                         std::fprintf(stderr, "FAIL slot %d: %s\n", slot, e.what());
                         std::fflush(stderr);
